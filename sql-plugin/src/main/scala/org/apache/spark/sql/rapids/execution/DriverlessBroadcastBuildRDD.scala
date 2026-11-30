@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import org.apache.spark.{Partition, ShuffleDependency, TaskContext}
 import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.execution.CoalescedPartitionSpec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, ShuffleReadSnapshotProvider}
 import org.apache.spark.sql.types.StructType
@@ -33,7 +34,8 @@ private[execution] class DriverlessBroadcastBuildRDD(
     schema: StructType,
     output: Seq[Attribute],
     joinMetrics: Map[String, GpuMetric],
-    conf: RapidsConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics) {
+    conf: RapidsConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics,
+      Array(CoalescedPartitionSpec(0, buildDependency.partitioner.numPartitions))) {
 
   private val maxExecutors = conf.driverlessBroadcastMaxExecutors
   private val codecConfigs = TableCompressionCodec.makeCodecConfig(conf)
@@ -63,7 +65,7 @@ private[execution] class DriverlessBroadcastBuildRDD(
           case _ => throw new IllegalStateException(
             "Driverless broadcast requires a GPU shuffle reader with output identities")
         }
-        val identity = snapshot.buildIdentity(shuffleId)
+        val identity = snapshot.buildIdentity(shuffleId, buildDependency.partitioner.numPartitions)
         var builtHere = false
         val result = GpuShuffleEnv.getBroadcastCache.getOrBuild[ColumnarBatch](shuffleId, () => {
           DriverlessBroadcastPolicy.checkExecutorLimit(maxExecutors)

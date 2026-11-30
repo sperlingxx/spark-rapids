@@ -17,14 +17,15 @@ package org.apache.spark.sql.rapids.execution
 
 import java.util.concurrent.Future
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuMetric, GpuSinglePartitioning, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuCoalesceBatches, GpuMetric, GpuSinglePartitioning, RapidsConf}
 
 import org.apache.spark.{MapOutputStatistics, SparkContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, PartialMapperPartitionSpec, ShufflePartitionSpec, SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.util.ThreadUtils
@@ -33,8 +34,11 @@ import org.apache.spark.util.ThreadUtils
 private[execution] class DriverlessBroadcastStage(
     exchange: GpuBroadcastExchangeExec, context: SparkContext)
     extends Logging {
-  val shuffle: GpuShuffleExchangeExec = GpuShuffleExchangeExec(
-    GpuSinglePartitioning, exchange.child, ENSURE_REQUIREMENTS)(GpuSinglePartitioning)
+  val shuffle: GpuShuffleExchangeExec =
+    DriverlessBroadcastStage.reusableShuffle(exchange.child).getOrElse {
+      GpuShuffleExchangeExec(
+        GpuSinglePartitioning, exchange.child, ENSURE_REQUIREMENTS)(GpuSinglePartitioning)
+    }
 
   @volatile private var accepted = false
   private var completedStatistics: Option[MapOutputStatistics] = None
@@ -108,6 +112,49 @@ private[execution] class DriverlessBroadcastStage(
 
 object DriverlessBroadcastStage {
   val eligible = TreeNodeTag[Boolean]("rapids.driverlessBroadcast.aqeBuild")
+
+  private[execution] def reusableShuffle(plan: SparkPlan): Option[GpuShuffleExchangeExec] = {
+    plan match {
+      case batches: GpuCoalesceBatches => reusableShuffle(batches.child)
+      case stage: ShuffleQueryStageExec if stage.isMaterialized =>
+        stage.shuffle match {
+          case gpu: GpuShuffleExchangeExec if gpu.gpuOutputPartitioning.usesGPUShuffle => Some(gpu)
+          case _ => None
+        }
+      case reader: GpuCustomShuffleReaderExec =>
+        reader.child match {
+          case stage: ShuffleQueryStageExec if stage.isMaterialized =>
+            reusableShuffle(stage).filter { shuffle =>
+              coversWholeShuffle(reader.partitionSpecs, shuffle.numMappers, shuffle.numPartitions)
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  // Only bypass mapper-oriented readers that cover the producer exactly once. Partial/skew
+  // reads and operators that change rows must retain the existing broadcast preparation path.
+  private[execution] def coversWholeShuffle(
+      specs: Seq[ShufflePartitionSpec],
+      numMappers: Int,
+      numReducers: Int): Boolean = {
+    val ranges = specs.map {
+      case PartialMapperPartitionSpec(map, start, end)
+          if map >= 0 && map < numMappers &&
+              start >= 0 && start < end && end <= numReducers =>
+        (map.toLong * numReducers + start, map.toLong * numReducers + end)
+      case CoalescedMapperPartitionSpec(start, end, count)
+          if count == numReducers && start >= 0 && start < end && end <= numMappers =>
+        (start.toLong * numReducers, end.toLong * numReducers)
+      case _ => (-1L, -1L)
+    }.sortBy(_._1)
+
+    ranges.headOption.exists(_._1 == 0L) &&
+      ranges.lastOption.exists(_._2 == numMappers.toLong * numReducers) &&
+      ranges.forall { case (start, end) => start < end } &&
+      ranges.zip(ranges.drop(1)).forall { case (left, right) => left._2 == right._1 }
+  }
 
   /** Tag only exchanges whose original parent was successfully converted to a GPU hash join. */
   def tagEligibleBuilds(original: SparkPlan, converted: SparkPlan): Unit = {

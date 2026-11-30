@@ -261,7 +261,8 @@ def test_executor_broadcast_nondeterministic_build_keeps_standard_path():
 
 
 @ignore_order(local=True)
-def test_executor_broadcast_aqe_converts_an_initial_shuffle_join():
+@pytest.mark.parametrize('local_read,partitions', [('true', 2), ('true', 16), ('false', 4)])
+def test_executor_broadcast_aqe_converts_an_initial_shuffle_join(local_read, partitions):
     _require_ucx()
 
     def query(spark):
@@ -277,10 +278,27 @@ def test_executor_broadcast_aqe_converts_an_initial_shuffle_join():
         assert plan_metric(join, 'executorBuilds') > 0
         assert plan_metric(join.fallbackBroadcast(), 'driverlessBuildBytes') > 0
         assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
+        original_stages = [node for node in collect_plan_nodes(
+            join.fallbackBroadcast().child(), include_wrapped=True)
+            if node.getClass().getSimpleName() == 'ShuffleQueryStageExec']
+        assert len(original_stages) == 1, join.fallbackBroadcast().toString()
+        original = original_stages[0].shuffle()
+        producer = join.fallbackBroadcast().admittedDriverlessShuffle().get()
+        assert original.numPartitions() == partitions
+        assert producer.shuffleId() == original.shuffleId(), \
+            'AQE broadcast must reuse the original build shuffle instead of repacking it:\n' + \
+            join.fallbackBroadcast().child().toString()
+        build_shuffles = [node for node in collect_plan_nodes(
+            join.buildPlan(), include_wrapped=True, deduplicate=True)
+            if node.getClass().getSimpleName() == 'GpuShuffleExchangeExec']
+        assert len(build_shuffles) == 1, join.buildPlan().toString()
+        assert build_shuffles[0].shuffleId() == original.shuffleId()
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': 'true',
-                                  'spark.sql.shuffle.partitions': '4',
+                                  'spark.sql.shuffle.partitions': str(partitions),
+                                  'spark.sql.adaptive.coalescePartitions.enabled': 'false',
+                                  'spark.sql.adaptive.localShuffleReader.enabled': local_read,
                                   'spark.sql.autoBroadcastJoinThreshold': '-1',
                                   'spark.sql.adaptive.autoBroadcastJoinThreshold': '1m'}),
         gpu_plan_assertion=check_native, require_non_empty=True)

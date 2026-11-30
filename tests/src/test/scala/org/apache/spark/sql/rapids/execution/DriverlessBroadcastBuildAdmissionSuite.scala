@@ -22,12 +22,44 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, LessThan, Literal, Rand}
-import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, FilterExec, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ProjectExec, ShufflePartitionSpec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.BlockManagerId
 
 class DriverlessBroadcastBuildAdmissionSuite extends AnyFunSuite {
+  test("build shuffle reuse accepts complete mapper reads including splits and groups") {
+    val split: Seq[ShufflePartitionSpec] = Seq(
+      PartialMapperPartitionSpec(0, 0, 1), PartialMapperPartitionSpec(0, 1, 3),
+      PartialMapperPartitionSpec(1, 0, 3))
+    assert(DriverlessBroadcastStage.coversWholeShuffle(split.reverse, 2, 3))
+    val grouped: Seq[ShufflePartitionSpec] = Seq(CoalescedMapperPartitionSpec(0, 2, 3),
+      CoalescedMapperPartitionSpec(2, 4, 3))
+    assert(DriverlessBroadcastStage.coversWholeShuffle(grouped, 4, 3))
+  }
+
+  test("build shuffle reuse rejects omitted, repeated, invalid and skewed block ranges") {
+    val complete: Seq[ShufflePartitionSpec] = Seq(
+      PartialMapperPartitionSpec(0, 0, 3), PartialMapperPartitionSpec(1, 0, 3))
+    val invalid: Seq[Seq[ShufflePartitionSpec]] = Seq(
+      Seq.empty,
+      complete.take(1),
+      complete ++ complete,
+      Seq(PartialMapperPartitionSpec(0, 0, 2), PartialMapperPartitionSpec(1, 0, 3)),
+      complete :+ PartialMapperPartitionSpec(0, 1, 2),
+      Seq(PartialMapperPartitionSpec(-1, 0, 3), PartialMapperPartitionSpec(1, 0, 3)),
+      Seq(PartialMapperPartitionSpec(0, 0, 4), PartialMapperPartitionSpec(1, 1, 3)),
+      Seq(CoalescedMapperPartitionSpec(0, 2, 2)),
+      Seq(CoalescedMapperPartitionSpec(0, 3, 3)),
+      Seq(PartialReducerPartitionSpec(0, 0, 2, 1L)),
+      Seq(CoalescedPartitionSpec(0, 1)))
+    invalid.foreach { specs =>
+      withClue(s"Unexpected reuse of $specs: ") {
+        assert(!DriverlessBroadcastStage.coversWholeShuffle(specs, 2, 3))
+      }
+    }
+  }
+
   test("driverless platform admission excludes Databricks without excluding Apache Spark") {
     Seq(DatabricksShimVersion(4, 0, 0, "17.3"),
       DatabricksShimVersion(4, 1, 0, "18.3")).foreach { version =>

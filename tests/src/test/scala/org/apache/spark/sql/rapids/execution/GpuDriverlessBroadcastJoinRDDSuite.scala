@@ -25,7 +25,8 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.{FetchFailed, HashPartitioner, NarrowDependency, ShuffleDependency, SparkConf, SparkContext, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.shuffle.FetchFailedException
-import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.execution.CoalescedPartitionSpec
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.rapids.ShuffleReadSnapshot
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -113,6 +114,39 @@ class GpuDriverlessBroadcastJoinRDDSuite extends AnyFunSuite with BeforeAndAfter
     assert(joined.dependencies(0).asInstanceOf[NarrowDependency[Int]].getParents(1) == Seq(1))
     assert(joined.dependencies(1).asInstanceOf[NarrowDependency[Int]].getParents(1) == Seq(0))
     assert(joined.collect().sorted.sameElements(Array(11, 12, 13, 14, 21, 22, 23, 24)))
+  }
+
+  test("one build reader partition reads every original bucket without another map stage") {
+    val written = context.longAccumulator("original build rows")
+    val shuffled = context.parallelize(0 until 12, 2).map { value =>
+      written.add(1)
+      (value % 3, null: ColumnarBatch)
+    }.partitionBy(new HashPartitioner(3))
+    assert(shuffled.count() == 12)
+    val dependency = shuffled.dependencies.head
+      .asInstanceOf[ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]]
+    val metrics: Map[String, SQLMetric] = Map(
+      GpuMetric.NUM_PARTITIONS -> SQLMetrics.createMetric(context, "read partitions"),
+      GpuMetric.PARTITION_SIZE -> SQLMetrics.createSizeMetric(context, "read bytes")) ++
+      SQLShuffleReadMetricsReporter.createShuffleReadMetrics(context)
+    val build = new DriverlessBroadcastBuildRDD(dependency, metrics, StructType(Nil), Nil,
+      Map.empty, new RapidsConf(Map("spark.rapids.shuffle.compression.codec" -> "none")))
+    assert(build.getNumPartitions == 1)
+    assert(build.dependencies.head eq dependency)
+    val spec = build.partitions.head.asInstanceOf[ShuffledBatchRDDPartition].spec
+    assert(spec == CoalescedPartitionSpec(0, 3))
+
+    // Read actual CPU shuffle blocks using the production build's partition specification;
+    // GPU payload assembly and CPU/GPU result parity are covered by shuffle_broadcast_test.py.
+    val reader = new ShuffledBatchRDD(dependency, metrics, Array(spec))
+    val joined = new GpuDriverlessBroadcastJoinRDD[Int, ColumnarBatch, (Int, Int)](
+      context.parallelize(Seq(1, 2), 2), reader, (input, openBuild) => {
+        val rows = openBuild().size
+        input.map(value => (value, rows))
+      })
+    assert(joined.collect().sorted.toSeq == Seq((1, 12), (2, 12)))
+    assert(written.value == 12L, "Reading all buckets must not repeat the build map stage")
+    assert(reader.dependency.shuffleId == dependency.shuffleId)
   }
 
   test("a consumer that reuses its build does not open the build iterator") {
