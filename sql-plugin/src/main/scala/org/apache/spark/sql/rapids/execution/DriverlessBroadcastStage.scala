@@ -24,10 +24,11 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, PartialMapperPartitionSpec, ShufflePartitionSpec, SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, PartialMapperPartitionSpec, ShufflePartitionSpec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS}
 import org.apache.spark.sql.execution.metric.SQLMetrics
+import org.apache.spark.sql.rapids.{GpuShuffleDependency, RapidsShuffleInternalManagerBase}
 import org.apache.spark.util.ThreadUtils
 
 /** AQE materializes the build shuffle, while its broadcast stage carries only a small token. */
@@ -118,7 +119,13 @@ object DriverlessBroadcastStage {
       case batches: GpuCoalesceBatches => reusableShuffle(batches.child)
       case stage: ShuffleQueryStageExec if stage.isMaterialized =>
         stage.shuffle match {
-          case gpu: GpuShuffleExchangeExec if gpu.gpuOutputPartitioning.usesGPUShuffle => Some(gpu)
+          case gpu: GpuShuffleExchangeExec =>
+            gpu.shuffleDependencyColumnar match {
+              case dep: GpuShuffleDependency[_, _, _]
+                  if RapidsShuffleInternalManagerBase.usesShuffleBufferCatalog(dep.shuffleHandle) &&
+                    dep.roundRobinRetryGuard.isEmpty => Some(gpu)
+              case _ => None
+            }
           case _ => None
         }
       case reader: GpuCustomShuffleReaderExec =>
@@ -133,27 +140,41 @@ object DriverlessBroadcastStage {
     }
   }
 
-  // Only bypass mapper-oriented readers that cover the producer exactly once. Partial/skew
-  // reads and operators that change rows must retain the existing broadcast preparation path.
+  // Only bypass readers that cover the producer exactly once, either by mapper or by reducer.
+  // Partial/skew reads and operators that change rows retain the existing preparation path.
   private[execution] def coversWholeShuffle(
       specs: Seq[ShufflePartitionSpec],
       numMappers: Int,
       numReducers: Int): Boolean = {
-    val ranges = specs.map {
-      case PartialMapperPartitionSpec(map, start, end)
-          if map >= 0 && map < numMappers &&
-              start >= 0 && start < end && end <= numReducers =>
-        (map.toLong * numReducers + start, map.toLong * numReducers + end)
-      case CoalescedMapperPartitionSpec(start, end, count)
-          if count == numReducers && start >= 0 && start < end && end <= numMappers =>
-        (start.toLong * numReducers, end.toLong * numReducers)
-      case _ => (-1L, -1L)
-    }.sortBy(_._1)
+    def coversExactInterval(ranges: Seq[(Long, Long)], end: Long): Boolean = {
+      val sorted = ranges.sortBy(_._1)
+      sorted.headOption.exists(_._1 == 0L) && sorted.lastOption.exists(_._2 == end) &&
+        sorted.forall { case (start, stop) => start < stop } &&
+        sorted.zip(sorted.drop(1)).forall { case (left, right) => left._2 == right._1 }
+    }
 
-    ranges.headOption.exists(_._1 == 0L) &&
-      ranges.lastOption.exists(_._2 == numMappers.toLong * numReducers) &&
-      ranges.forall { case (start, end) => start < end } &&
-      ranges.zip(ranges.drop(1)).forall { case (left, right) => left._2 == right._1 }
+    if (numMappers < 0 || numReducers <= 0) {
+      false
+    } else if (specs.forall(_.isInstanceOf[CoalescedPartitionSpec])) {
+      val ranges = specs.map {
+        case CoalescedPartitionSpec(start, end, _)
+            if start >= 0 && start < end && end <= numReducers => (start.toLong, end.toLong)
+        case _ => (-1L, -1L)
+      }
+      coversExactInterval(ranges, numReducers.toLong)
+    } else {
+      val ranges = specs.map {
+        case PartialMapperPartitionSpec(map, start, end)
+            if map >= 0 && map < numMappers &&
+                start >= 0 && start < end && end <= numReducers =>
+          (map.toLong * numReducers + start, map.toLong * numReducers + end)
+        case CoalescedMapperPartitionSpec(start, end, count)
+            if count == numReducers && start >= 0 && start < end && end <= numMappers =>
+          (start.toLong * numReducers, end.toLong * numReducers)
+        case _ => (-1L, -1L)
+      }
+      coversExactInterval(ranges, numMappers.toLong * numReducers)
+    }
   }
 
   /** Tag only exchanges whose original parent was successfully converted to a GPU hash join. */

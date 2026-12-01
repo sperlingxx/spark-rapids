@@ -18,13 +18,13 @@ package org.apache.spark.sql.rapids.execution
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
-import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuMetric, GpuRangeExec, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuFilterExec, GpuLiteral, GpuMetric, GpuPartitioning, GpuProjectExec, GpuRangeExec, GpuRoundRobinPartitioning, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
+import com.nvidia.spark.rapids.shims.{BroadcastExchangeShims, GpuHashPartitioning}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.{MapOutputStatistics, SparkEnv, SparkException}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
@@ -33,20 +33,25 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
-import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, SparkPlan, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.catalyst.plans.physical.{IdentityBroadcastMode, UnknownPartitioning}
+import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec, SparkPlan, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.adaptive.{DriverlessShuffleStageTestSupport, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
-import org.apache.spark.sql.rapids.GpuShuffleEnv
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.rapids.{GpuShuffleDependency, GpuShuffleEnv, RapidsShuffleInternalManagerBase}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object DriverlessBroadcastCancellationSuite {
-  case class EmptyColumnarPlan(override val output: Seq[Attribute] = Seq.empty)
-      extends LeafExecNode {
+  case class EmptyColumnarPlan(
+      override val output: Seq[Attribute] = Seq.empty,
+      numPartitions: Int = 0) extends LeafExecNode {
     override def supportsColumnar: Boolean = true
     override protected def doExecute(): RDD[InternalRow] = sparkContext.emptyRDD
-    override protected def doExecuteColumnar(): RDD[ColumnarBatch] = sparkContext.emptyRDD
+    override protected def doExecuteColumnar(): RDD[ColumnarBatch] = {
+      if (numPartitions == 0) sparkContext.emptyRDD
+      else sparkContext.parallelize(Seq.empty[ColumnarBatch], numPartitions)
+    }
   }
 }
 
@@ -88,6 +93,88 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     override protected lazy val materializationFuture = {
       started()
       initial
+    }
+  }
+
+  private def buildShuffleStage(
+      partitioning: GpuPartitioning = GpuHashPartitioning(Seq(GpuLiteral(1, IntegerType)), 3)):
+      ShuffleQueryStageExec = {
+    val shuffle = GpuShuffleExchangeExec(partitioning, EmptyColumnarPlan(numPartitions = 2),
+      ENSURE_REQUIREMENTS)(UnknownPartitioning(partitioning.numPartitions))
+    val stage = ShuffleQueryStageExec(1, shuffle, shuffle.canonicalized)
+    // Exercise selection without executing CUDA work. Integration tests materialize real outputs.
+    DriverlessShuffleStageTestSupport.setResult(stage, Some(new MapOutputStatistics(
+      shuffle.shuffleId, Array.fill(partitioning.numPartitions)(0L))))
+    stage
+  }
+
+  test("build shuffle selection unwraps materialized stages and complete readers") {
+    session.withActive {
+      val stage = buildShuffleStage()
+      val shuffle = stage.shuffle.asInstanceOf[GpuShuffleExchangeExec]
+      assert(RapidsShuffleInternalManagerBase.usesShuffleBufferCatalog(
+        shuffle.shuffleDependencyColumnar.shuffleHandle))
+      val reused = stage.newReuseInstance(2, stage.output)
+      val specs: Seq[Seq[ShufflePartitionSpec]] = Seq(
+        Seq(PartialMapperPartitionSpec(0, 0, 3), PartialMapperPartitionSpec(1, 0, 3)),
+        Seq(CoalescedMapperPartitionSpec(0, 2, 3)),
+        Seq(CoalescedPartitionSpec(1, 3), CoalescedPartitionSpec(0, 1)))
+      val plans = Seq(stage, reused,
+        GpuCoalesceBatches(GpuCoalesceBatches(stage, TargetSize(1024)), TargetSize(2048))) ++
+        specs.map { parts => GpuCustomShuffleReaderExec(stage, parts) }
+      plans.foreach { plan =>
+        assert(DriverlessBroadcastStage.reusableShuffle(plan).exists(_ eq shuffle), plan.toString)
+      }
+    }
+  }
+
+  test("build shuffle selection preserves transforms and rejects incomplete stages or readers") {
+    session.withActive {
+      val stage = buildShuffleStage()
+      val plans = Seq(
+        GpuFilterExec(GpuLiteral(true, BooleanType), stage)(),
+        GpuProjectExec(Nil, stage)(),
+        GpuCustomShuffleReaderExec(stage, Seq(CoalescedPartitionSpec(0, 1))),
+        GpuCustomShuffleReaderExec(stage, Seq(PartialReducerPartitionSpec(0, 0, 1, 1L))))
+      plans.foreach { plan =>
+        assert(DriverlessBroadcastStage.reusableShuffle(plan).isEmpty, plan.toString)
+      }
+      DriverlessShuffleStageTestSupport.setResult(stage, None)
+      assert(DriverlessBroadcastStage.reusableShuffle(stage).isEmpty)
+      assert(DriverlessBroadcastStage.reusableShuffle(
+        GpuCustomShuffleReaderExec(stage, Seq(CoalescedPartitionSpec(0, 3)))).isEmpty)
+    }
+  }
+
+  test("build shuffle selection rejects non-catalog outputs and indeterminate round robin") {
+    session.withActive {
+      val stage = buildShuffleStage()
+      val dependency = stage.shuffle.asInstanceOf[GpuShuffleExchangeExec]
+        .shuffleDependencyColumnar.asInstanceOf[GpuShuffleDependency[_, _, _]]
+      dependency.checksumFallback = true
+      assert(DriverlessBroadcastStage.reusableShuffle(stage).isEmpty)
+
+      val enabled = session.conf.getOption("spark.rapids.shuffle.enabled")
+      try {
+        session.conf.set("spark.rapids.shuffle.enabled", "false")
+        val nonCatalog = buildShuffleStage()
+        assert(!RapidsShuffleInternalManagerBase.usesShuffleBufferCatalog(
+          nonCatalog.shuffle.asInstanceOf[GpuShuffleExchangeExec]
+            .shuffleDependencyColumnar.shuffleHandle))
+        assert(DriverlessBroadcastStage.reusableShuffle(nonCatalog).isEmpty)
+      } finally {
+        enabled match {
+          case Some(value) => session.conf.set("spark.rapids.shuffle.enabled", value)
+          case None => session.conf.unset("spark.rapids.shuffle.enabled")
+        }
+      }
+      val roundRobin = buildShuffleStage(GpuRoundRobinPartitioning(3))
+      val roundRobinDependency = roundRobin.shuffle.asInstanceOf[GpuShuffleExchangeExec]
+        .shuffleDependencyColumnar.asInstanceOf[GpuShuffleDependency[_, _, _]]
+      assert(roundRobinDependency.roundRobinRetryGuard.isDefined)
+      assert(DriverlessBroadcastStage.reusableShuffle(roundRobin).isEmpty)
+      assert(DriverlessBroadcastStage.reusableShuffle(
+        buildShuffleStage(GpuRoundRobinPartitioning(1))).isDefined)
     }
   }
 

@@ -261,13 +261,18 @@ def test_executor_broadcast_nondeterministic_build_keeps_standard_path():
 
 
 @ignore_order(local=True)
-@pytest.mark.parametrize('local_read,partitions', [('true', 2), ('true', 16), ('false', 4)])
-def test_executor_broadcast_aqe_converts_an_initial_shuffle_join(local_read, partitions):
+@pytest.mark.parametrize('local_read,partitions,coalesce,repartition', [
+    ('true', 2, 'false', False), ('true', 16, 'false', False), ('false', 4, 'false', False),
+    ('false', 4, 'true', False), ('true', 4, 'true', False), ('true', 4, 'true', True)])
+def test_executor_broadcast_aqe_converts_an_initial_shuffle_join(
+        local_read, partitions, coalesce, repartition):
     _require_ucx()
 
     def query(spark):
-        left = spark.range(128, numPartitions=8).selectExpr('id % 11 AS key', 'id AS probe')
+        left = spark.range(8192, numPartitions=8).selectExpr('id % 11 AS key', 'id AS probe')
         right = spark.range(24, numPartitions=4).selectExpr('id % 11 AS key', 'id AS build')
+        if repartition:
+            right = right.repartition('key')
         return left.join(right, 'key')
 
     def check_native(cpu_plan, gpu_plan):
@@ -282,6 +287,13 @@ def test_executor_broadcast_aqe_converts_an_initial_shuffle_join(local_read, par
             join.fallbackBroadcast().child(), include_wrapped=True)
             if node.getClass().getSimpleName() == 'ShuffleQueryStageExec']
         assert len(original_stages) == 1, join.fallbackBroadcast().toString()
+        if coalesce == 'true' and (local_read == 'false' or repartition):
+            readers = [node for node in collect_plan_nodes(
+                join.fallbackBroadcast().child(), include_wrapped=True)
+                if node.getClass().getSimpleName() == 'GpuCustomShuffleReaderExec']
+            assert readers, join.fallbackBroadcast().toString()
+            assert readers[0].partitionSpecs().apply(0).getClass().getSimpleName() == \
+                'CoalescedPartitionSpec'
         original = original_stages[0].shuffle()
         producer = join.fallbackBroadcast().admittedDriverlessShuffle().get()
         assert original.numPartitions() == partitions
@@ -297,11 +309,104 @@ def test_executor_broadcast_aqe_converts_an_initial_shuffle_join(local_read, par
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': 'true',
                                   'spark.sql.shuffle.partitions': str(partitions),
-                                  'spark.sql.adaptive.coalescePartitions.enabled': 'false',
+                                  'spark.sql.adaptive.coalescePartitions.enabled': coalesce,
                                   'spark.sql.adaptive.localShuffleReader.enabled': local_read,
                                   'spark.sql.autoBroadcastJoinThreshold': '-1',
-                                  'spark.sql.adaptive.autoBroadcastJoinThreshold': '1m'}),
+                                  'spark.sql.adaptive.autoBroadcastJoinThreshold': '4k'}),
         gpu_plan_assertion=check_native, require_non_empty=True)
+
+
+@ignore_order(local=True)
+def test_executor_broadcast_preserves_projection_above_materialized_shuffle():
+    _require_ucx()
+
+    def query(spark):
+        probe = spark.range(128, numPartitions=8).selectExpr('id % 11 AS k', 'id AS p')
+        build = spark.range(24, numPartitions=4).selectExpr('id % 11 AS k', 'id AS b')
+        build = build.repartition('k').selectExpr('k', 'b + 100 AS b')
+        return probe.join(broadcast(build), 'k')
+
+    def check_projection(cpu_plan, gpu_plan):
+        join = _native_join(gpu_plan)
+        producer = join.fallbackBroadcast().admittedDriverlessShuffle().get()
+        nodes = collect_plan_nodes(producer.child(), include_wrapped=True)
+        stages = [node for node in nodes if node.getClass().getSimpleName() ==
+                  'ShuffleQueryStageExec']
+        assert len(stages) == 1, producer.toString()
+        assert stages[0].shuffle().numPartitions() == 4
+        assert producer.shuffleId() != stages[0].shuffle().shuffleId()
+        assert producer.numPartitions() == 1
+        assert any(node.getClass().getSimpleName() == 'GpuProjectExec' and
+                   any(child.getClass().getSimpleName() == 'ShuffleQueryStageExec'
+                       for child in collect_plan_nodes(node.child(), include_wrapped=True))
+                   for node in nodes), producer.toString()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': 'true',
+                                  'spark.sql.shuffle.partitions': '4',
+                                  'spark.sql.adaptive.coalescePartitions.enabled': 'true'}),
+        gpu_plan_assertion=check_projection, require_non_empty=True)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('other_join', ['shuffle_hash', 'broadcast'])
+def test_executor_broadcast_aqe_reuses_shuffle_with_multiple_consumers(other_join):
+    _require_ucx()
+
+    def query(spark):
+        build = spark.range(24, numPartitions=4).selectExpr('id % 11 AS k', 'id AS b')
+        first = spark.range(8192, numPartitions=8).selectExpr('id % 11 AS k', 'id AS p')
+        second = spark.range(16384, numPartitions=8).selectExpr('id % 11 AS k', 'id + 1000 AS p')
+        other_build = build.hint('SHUFFLE_HASH') if other_join == 'shuffle_hash' else build
+        return first.join(build, 'k').select('p', 'b').unionAll(
+            second.join(other_build, 'k').select('p', 'b'))
+
+    def check_reuse(cpu_plan, gpu_plan):
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True, deduplicate=True)
+        native = [node for node in nodes if node.getClass().getSimpleName() ==
+                  'GpuDriverlessBroadcastHashJoinExec']
+        assert len(native) == (1 if other_join == 'shuffle_hash' else 2), gpu_plan.toString()
+        producers = [join.fallbackBroadcast().admittedDriverlessShuffle().get() for join in native]
+        assert len({producer.shuffleId() for producer in producers}) == 1
+        producer_id = producers[0].shuffleId()
+        assert producers[0].numPartitions() == 4
+        for join in native:
+            stages = [node for node in collect_plan_nodes(
+                join.fallbackBroadcast().child(), include_wrapped=True)
+                if node.getClass().getSimpleName() == 'ShuffleQueryStageExec']
+            assert len(stages) == 1
+            assert stages[0].shuffle().shuffleId() == producer_id
+        assert any(node.getClass().getSimpleName() == 'ReusedExchangeExec' for node in nodes)
+        if other_join == 'shuffle_hash':
+            shuffled = [node for node in nodes if node.getClass().getSimpleName() ==
+                        'GpuShuffledHashJoinExec']
+            assert len(shuffled) == 1, gpu_plan.toString()
+            shared = [node for node in collect_plan_nodes(
+                shuffled[0], include_wrapped=True)
+                if node.getClass().getSimpleName() == 'GpuShuffleExchangeExec' and
+                node.shuffleId() == producer_id]
+            assert shared, 'Partitioned and broadcast consumers must share the original exchange'
+        else:
+            builds = sum(plan_metric(join, 'executorBuilds') for join in native)
+            executors = max(1, get_spark_i_know_what_i_am_doing().sparkContext
+                            ._jsc.sc().getExecutorMemoryStatus().size() - 1)
+            assert 0 < builds <= executors
+            assert sum(plan_metric(join, 'executorBuildCacheHits') for join in native) > 0
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': 'true',
+                                  'spark.sql.exchange.reuse': 'true',
+                                  'spark.rapids.sql.join.useShuffledSymmetricHashJoin': 'false',
+                                  'spark.sql.shuffle.partitions': '4',
+                                  'spark.sql.adaptive.coalescePartitions.enabled': 'true',
+                                  # Keep several probe tasks per executor to exercise cache hits.
+                                  'spark.sql.adaptive.localShuffleReader.enabled': 'false',
+                                  'spark.sql.adaptive.coalescePartitions.parallelismFirst': 'false',
+                                  'spark.sql.adaptive.coalescePartitions.minPartitionSize': '1',
+                                  'spark.sql.adaptive.advisoryPartitionSizeInBytes': '1',
+                                  'spark.sql.autoBroadcastJoinThreshold': '-1',
+                                  'spark.sql.adaptive.autoBroadcastJoinThreshold': '4k'}),
+        gpu_plan_assertion=check_reuse, require_non_empty=True)
 
 
 @ignore_order(local=True)

@@ -60,6 +60,29 @@ class DriverlessBroadcastBuildAdmissionSuite extends AnyFunSuite {
     }
   }
 
+  test("coalesced build reads require complete, non-overlapping reducer coverage") {
+    val complete: Seq[ShufflePartitionSpec] = Seq(CoalescedPartitionSpec(0, 3))
+    assert(DriverlessBroadcastStage.coversWholeShuffle(complete, 2, 3))
+    assert(DriverlessBroadcastStage.coversWholeShuffle(complete, 0, 3))
+    assert(DriverlessBroadcastStage.coversWholeShuffle(
+      Seq(CoalescedPartitionSpec(1, 3), CoalescedPartitionSpec(0, 1)), 2, 3))
+    val invalid: Seq[Seq[ShufflePartitionSpec]] = Seq(
+      Seq(CoalescedPartitionSpec(0, 2), CoalescedPartitionSpec(1, 3)),
+      Seq(CoalescedPartitionSpec(0, 1), CoalescedPartitionSpec(2, 3)),
+      complete ++ complete,
+      Seq(CoalescedPartitionSpec(-1, 3)),
+      Seq(CoalescedPartitionSpec(0, 4)),
+      Seq(CoalescedPartitionSpec(0, 0)),
+      complete :+ PartialReducerPartitionSpec(0, 0, 2, 1L),
+      complete :+ PartialMapperPartitionSpec(0, 0, 3))
+    invalid.foreach { specs =>
+      assert(!DriverlessBroadcastStage.coversWholeShuffle(specs, 2, 3), s"$specs")
+    }
+    assert(!DriverlessBroadcastStage.coversWholeShuffle(complete, -1, 3))
+    assert(!DriverlessBroadcastStage.coversWholeShuffle(complete, 2, 0))
+    assert(!DriverlessBroadcastStage.coversWholeShuffle(complete, 2, -1))
+  }
+
   test("driverless platform admission excludes Databricks without excluding Apache Spark") {
     Seq(DatabricksShimVersion(4, 0, 0, "17.3"),
       DatabricksShimVersion(4, 1, 0, "18.3")).foreach { version =>
