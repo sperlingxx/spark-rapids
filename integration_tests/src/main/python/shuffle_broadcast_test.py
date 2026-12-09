@@ -14,6 +14,7 @@
 
 import os
 import re
+import time
 
 import pytest
 from pyspark import InheritableThread, TaskContext
@@ -284,6 +285,199 @@ def test_executor_broadcast_aqe_converts_an_initial_shuffle_join():
                                   'spark.sql.autoBroadcastJoinThreshold': '-1',
                                   'spark.sql.adaptive.autoBroadcastJoinThreshold': '1m'}),
         gpu_plan_assertion=check_native, require_non_empty=True)
+
+
+# AQE plans every join below as a shuffled join and converts it into a broadcast join after
+# the build shuffle is materialized, so the build can read that hash-partitioned shuffle.
+_converted_conf = dict(_conf, **{
+    'spark.sql.adaptive.enabled': 'true',
+    'spark.sql.shuffle.partitions': '4',
+    'spark.sql.autoBroadcastJoinThreshold': '-1',
+    'spark.sql.adaptive.autoBroadcastJoinThreshold': '1m'})
+
+_direct_reuse_prefix = 'spark.rapids.sql.driverlessBroadcast.directShuffleReuse.'
+
+
+def _converted_join(spark, build_value='id'):
+    probe = spark.range(128, numPartitions=8).selectExpr('id % 11 AS key', 'id AS probe')
+    build = spark.range(24, numPartitions=4).selectExpr(
+        'id % 11 AS key', f'{build_value} AS build')
+    return probe.join(build, 'key').select('probe', 'build')
+
+
+def _stage_shuffle_ids(plan):
+    # Only AQE query stages: a repack is the driverless join's build child, wrapped in a
+    # ReusedExchangeExec that collect_plan_nodes follows, but it is never a query stage.
+    return {node.shuffle().shuffleId()
+            for node in collect_plan_nodes(plan, include_wrapped=True)
+            if node.getClass().getSimpleName() == 'ShuffleQueryStageExec'}
+
+
+def _assert_build_read(gpu_plan, direct):
+    """Check whether the driverless build read the plan's own build shuffle or a repack."""
+    join = _native_join(gpu_plan)
+    assert plan_metric(join, 'executorBuilds') > 0
+    exchange = join.fallbackBroadcast()
+    assert_metric_unset_or_zero(exchange, 'collectTime')
+    assert plan_metric(exchange, 'driverlessStageFallbacks') == 0
+    admitted = exchange.admittedDriverlessShuffle()
+    assert admitted.isDefined(), gpu_plan.toString()
+    shuffle = admitted.get()
+    partitions = shuffle.outputPartitioning().numPartitions()
+    if direct:
+        assert plan_metric(exchange, 'driverlessDirectReuses') == 1
+        assert_metric_unset_or_zero(exchange, 'driverlessReuseGateRejections')
+        # The hash-partitioned build stage, not a hidden single-partition repack.
+        assert partitions == 4, partitions
+        assert shuffle.shuffleId() in _stage_shuffle_ids(gpu_plan), gpu_plan.toString()
+    else:
+        assert_metric_unset_or_zero(exchange, 'driverlessDirectReuses')
+        assert partitions == 1, partitions
+        assert shuffle.shuffleId() not in _stage_shuffle_ids(gpu_plan), gpu_plan.toString()
+    return join, shuffle
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('coalesce', ['false', 'true'])
+@pytest.mark.parametrize('local_reader', ['false', 'true'])
+def test_driverless_broadcast_aqe_reads_build_shuffle_directly(coalesce, local_reader):
+    _require_ucx()
+
+    def check_direct(cpu_plan, gpu_plan):
+        assert 'SortMergeJoin' in cpu_plan.initialPlan().toString()
+        _assert_build_read(gpu_plan, direct=True)
+
+    # Coalescing leaves a complete reducer-range read; the local reader leaves mapper reads.
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        _converted_join, conf=dict(_converted_conf, **{
+            'spark.sql.adaptive.coalescePartitions.enabled': coalesce,
+            'spark.sql.adaptive.localShuffleReader.enabled': local_reader}),
+        gpu_plan_assertion=check_direct, require_non_empty=True)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('mode', ['gate', 'disabled', 'nondeterministic'])
+def test_driverless_broadcast_aqe_repacks_build_shuffle_when_not_reused(mode):
+    _require_ucx()
+    conf = {}
+    query = _converted_join
+    if mode == 'gate':
+        # Every non-empty build shuffle is now fragmented: too many blocks, all too small.
+        conf = {_direct_reuse_prefix + 'maxBlocks': '0',
+                _direct_reuse_prefix + 'minAvgBlockBytes': '1g'}
+    elif mode == 'disabled':
+        conf = {_direct_reuse_prefix + 'enabled': 'false'}
+    else:
+        # Admission sees the converted build stage as a leaf; reuse must look inside it.
+        def query(spark):
+            return _converted_join(spark, 'rand(17)')
+
+    def check_repack(cpu_plan, gpu_plan):
+        if mode == 'nondeterministic' and not any(
+                node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec'
+                for node in collect_plan_nodes(gpu_plan, include_wrapped=True)):
+            return  # The standard broadcast path is also safe; only direct reuse is not.
+        join, _ = _assert_build_read(gpu_plan, direct=False)
+        exchange = join.fallbackBroadcast()
+        if mode == 'gate':
+            assert plan_metric(exchange, 'driverlessReuseGateRejections') == 1
+        else:
+            assert_metric_unset_or_zero(exchange, 'driverlessReuseGateRejections')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_converted_conf, **conf),
+        gpu_plan_assertion=check_repack, require_non_empty=True)
+
+
+@ignore_order(local=True)
+def test_driverless_broadcast_aqe_direct_build_shared_with_shuffled_join():
+    _require_ucx()
+
+    # One build shuffle feeds a hinted shuffled hash join and a join that AQE converts.
+    def query(spark):
+        return spark.sql('''
+            WITH d AS (SELECT id % 11 AS key, id AS build FROM range(0, 24, 1, 4)),
+                 f AS (SELECT id % 11 AS key, id AS probe FROM range(0, 128, 1, 8))
+            SELECT /*+ SHUFFLE_HASH(d) */ f.probe, d.build FROM f JOIN d ON f.key = d.key
+            UNION ALL
+            SELECT f.probe + 1000, d.build FROM f JOIN d ON f.key = d.key
+        ''')
+
+    def check_shared(cpu_plan, gpu_plan):
+        cpu_names = [node.getClass().getSimpleName()
+                     for node in collect_plan_nodes(cpu_plan, include_wrapped=True)]
+        assert 'ShuffledHashJoinExec' in cpu_names, cpu_plan.toString()
+        _, shuffle = _assert_build_read(gpu_plan, direct=True)
+        shuffled = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                    if node.getClass().getSimpleName().startswith('GpuShuffled') and
+                    'HashJoin' in node.getClass().getSimpleName()]
+        assert len(shuffled) == 1, gpu_plan.toString()
+        assert shuffle.shuffleId() in _stage_shuffle_ids(shuffled[0]), gpu_plan.toString()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_converted_conf, **{'spark.sql.exchange.reuse': 'true'}),
+        gpu_plan_assertion=check_shared, require_non_empty=True)
+
+
+def _collect_with_map_attempts(session, frame, expected):
+    helper = session.sparkContext._jvm.org.apache.spark.sql.rapids.testing \
+        .ExecutorBroadcastFaultSupport
+    observed = list(helper.collectWithMapAttempts(session._jsparkSession, frame._jdf))
+    attempts = set(map(int, observed[0].split(','))) if observed[0] else set()
+    assert sorted(tuple(map(int, row.split(':'))) for row in observed[1:]) == expected
+    return attempts
+
+
+def test_driverless_broadcast_aqe_direct_build_recomputes_lost_outputs():
+    _require_ucx()
+    expected = with_cpu_session(lambda session: _rows(_converted_join(session)))
+
+    def check(session):
+        frame = _converted_join(session)
+        original_attempts = _collect_with_map_attempts(session, frame, expected)
+        assert original_attempts
+        plan = frame._jdf.queryExecution().executedPlan()
+        _, shuffle = _assert_build_read(plan, direct=True)
+        shuffle_id = shuffle.shuffleId()
+        # Removing every block of the multi-partition build makes the next read fetch-fail.
+        session.sparkContext._jvm.org.apache.spark.sql.rapids.testing \
+            .ExecutorBroadcastFaultSupport.removeBuildOutputs(shuffle_id)
+        current_attempts = _collect_with_map_attempts(session, frame, expected)
+        assert current_attempts and current_attempts.isdisjoint(original_attempts)
+        join = _native_join(frame._jdf.queryExecution().executedPlan())
+        assert join.fallbackBroadcast().admittedDriverlessShuffle().get().shuffleId() == shuffle_id
+        assert plan_metric(join, 'executorBuilds') > 0
+
+    with_gpu_session(check, conf=_converted_conf)
+
+
+def test_driverless_broadcast_aqe_direct_build_after_query_end_reclaim():
+    _require_ucx()
+    spark = get_spark_i_know_what_i_am_doing()
+    startup = spark.sparkContext.getConf()
+    if _get_plugin_conf(
+            startup, 'spark.cudf.shuffle.ucx.cleanupOnQueryEnd.enabled', 'false').lower() != 'true':
+        pytest.skip('Requires spark.cudf.shuffle.ucx.cleanupOnQueryEnd.enabled at startup')
+    expected = with_cpu_session(lambda session: _rows(_converted_join(session)))
+
+    def check(session):
+        frame = _converted_join(session)
+        assert _collect_with_map_attempts(session, frame, expected)
+        _, shuffle = _assert_build_read(frame._jdf.queryExecution().executedPlan(), direct=True)
+        shuffle_id = shuffle.shuffleId()
+        # The driver clears a reclaimed shuffle's map outputs shortly after its query ends.
+        # Wait for that clear so the next action deterministically recomputes the build.
+        session.sparkContext._jsc.sc().listenerBus().waitUntilEmpty(30000)
+        tracker = session.sparkContext._jsc.sc().env().mapOutputTracker()
+        deadline = time.monotonic() + 30
+        while tracker.getNumAvailableOutputs(shuffle_id) > 0:
+            assert time.monotonic() < deadline, 'The reused build shuffle was not reclaimed'
+            time.sleep(0.1)
+        assert _collect_with_map_attempts(session, frame, expected)
+        join = _native_join(frame._jdf.queryExecution().executedPlan())
+        assert plan_metric(join, 'executorBuilds') > 0
+
+    with_gpu_session(check, conf=_converted_conf)
 
 
 @ignore_order(local=True)
@@ -954,3 +1148,228 @@ def test_driverless_broadcast_respects_configured_standard_byte_limit(aqe):
     with_gpu_session(check, conf=dict(_conf, **{
         'spark.sql.adaptive.enabled': aqe,
         'spark.sql.maxBroadcastTableSize': '128b'}))
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('mode', [
+    'win_1',
+    'win_4',
+    'sibling',
+    'oversized_fallback',
+    'budget_fallback',
+    'hybrid_ceiling_win',
+    'hybrid_ceiling_fallback'])
+def test_driverless_admission_build_first(mode):
+    _require_ucx()
+    build_rows = 1 if mode == 'win_1' else (
+        900 if mode in ('oversized_fallback', 'hybrid_ceiling_fallback') else 4)
+    sibling = mode == 'sibling'
+    hybrid_ceiling = mode in ('hybrid_ceiling_win', 'hybrid_ceiling_fallback')
+    expect_win = mode in ('win_1', 'win_4', 'sibling', 'hybrid_ceiling_win')
+
+    def query(spark):
+        probe = spark.range(10000, numPartitions=4).selectExpr('id AS pk')
+        build = spark.range(1000, numPartitions=4).where(f'id < {build_rows}').selectExpr(
+            'id AS bk')
+        if sibling:
+            nation = broadcast(spark.range(4, numPartitions=1).selectExpr('id AS nk'))
+            build = build.join(nation, build.bk == nation.nk, 'left_semi')
+        return probe.join(build, probe.pk == build.bk).select('pk')
+
+    def check_build_first(cpu_plan, gpu_plan):
+        assert 'Defer' in gpu_plan.initialPlan().toString(), gpu_plan.toString()
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True)
+        assert not any(node.getClass().getSimpleName() in ('DeferExec', 'GpuDeferExec')
+                       for node in nodes), gpu_plan.toString()
+        native = [node for node in nodes
+                  if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec'
+                  and node.joinType().toString() == 'Inner']
+        if expect_win:
+            assert len(native) == 1, gpu_plan.toString()
+            exchange = native[0].fallbackBroadcast()
+            assert plan_metric(native[0], 'executorBuilds') > 0
+            assert plan_metric(exchange, 'driverlessDirectReuses') == 1
+            assert_metric_unset_or_zero(exchange, 'driverlessReuseGateRejections')
+            assert_metric_unset_or_zero(exchange, 'collectTime')
+            assert_metric_unset_or_zero(exchange, 'driverlessStageFallbacks')
+            admitted = exchange.admittedDriverlessShuffle().get()
+            expected_partitions = 4 if hybrid_ceiling else 1
+            assert admitted.outputPartitioning().numPartitions() == expected_partitions, \
+                gpu_plan.toString()
+            # The native join replaces the broadcast stage with its reused build exchange.
+            shuffle_ids = {node.shuffleId() for node in nodes
+                           if node.getClass().getSimpleName() == 'GpuShuffleExchangeExec'}
+            assert admitted.shuffleId() in shuffle_ids, gpu_plan.toString()
+            if not sibling:
+                assert shuffle_ids == {admitted.shuffleId()}, gpu_plan.toString()
+            assert native[0].buildSide().toString() == 'GpuBuildRight'
+            assert not any('Shuffle' in node.getClass().getSimpleName()
+                           for node in collect_plan_nodes(native[0].left(), include_wrapped=True))
+        else:
+            assert not native, gpu_plan.toString()
+            assert any(node.getClass().getSimpleName() in (
+                'GpuShuffledSizedHashJoinExec', 'GpuShuffledHashJoinExec',
+                'GpuShuffledSymmetricHashJoinExec')
+                for node in nodes), gpu_plan.toString()
+            expected_stages = 2 if hybrid_ceiling else 3
+            assert len(_stage_shuffle_ids(gpu_plan)) == expected_stages, gpu_plan.toString()
+            if not hybrid_ceiling:
+                readers = [node for node in nodes
+                           if node.getClass().getSimpleName() == 'GpuCustomShuffleReaderExec']
+                assert readers, gpu_plan.toString()
+                assert any(
+                    reader.partitionSpecs().size() == 4 and
+                    reader.partitionSpecs().head().getClass().getSimpleName() ==
+                    'PartialMapperPartitionSpec'
+                    for reader in readers), gpu_plan.toString()
+
+    conf = dict(_converted_conf, **{
+        'spark.sql.adaptive.autoBroadcastJoinThreshold': '2048',
+        'spark.sql.adaptive.coalescePartitions.enabled': 'false',
+        'spark.sql.adaptive.localShuffleReader.enabled': 'false',
+        'spark.rapids.sql.driverlessBroadcast.admission.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.minProbeBytes': '0'})
+    if mode == 'budget_fallback':
+        conf['spark.rapids.sql.driverlessBroadcast.memoryBudget.enabled'] = 'true'
+        conf['spark.rapids.sql.driverlessBroadcast.maxTotalBytes'] = '0'
+    if hybrid_ceiling:
+        conf['spark.rapids.sql.aqe.probeDeferral.prePartitionStaging.maxBuildBytes'] = '1024'
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=conf, gpu_plan_assertion=check_build_first, require_non_empty=True)
+
+
+@ignore_order(local=True)
+def test_driverless_admission_rejects_standard_only_build():
+    _require_ucx()
+
+    def query(spark):
+        probe = spark.range(10000, numPartitions=4).selectExpr('id AS pk')
+        build = spark.range(1000, numPartitions=4).where('id < 4').selectExpr(
+            'id AS bk', 'CAST(id AS STRING) AS text')
+        build = build.selectExpr('bk', 'CAST(text AS BINARY) AS payload')
+        return probe.join(build, probe.pk == build.bk, 'left_outer').select('pk', 'payload')
+
+    def check_no_broadcast(cpu_plan, gpu_plan):
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True)
+        assert not any('BroadcastHashJoin' in node.getClass().getSimpleName()
+                       for node in nodes), gpu_plan.toString()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_converted_conf, **{
+            'spark.rapids.sql.driverlessBroadcast.admission.enabled': 'true',
+            'spark.rapids.sql.aqe.probeDeferral.enabled': 'true',
+            'spark.rapids.sql.aqe.probeDeferral.minProbeBytes': '0'}),
+        gpu_plan_assertion=check_no_broadcast, require_non_empty=True)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('reason', ['cpu_join', 'probe_subquery'])
+def test_driverless_admission_declines_unsupported_join(reason):
+    _require_ucx()
+
+    def query(spark):
+        probe = spark.range(10000, numPartitions=4).selectExpr('id AS pk')
+        if reason == 'probe_subquery':
+            probe = probe.where('pk < (SELECT max(id) FROM range(96))')
+        build = spark.range(1000, numPartitions=4).where('id < 4').selectExpr('id AS bk')
+        return probe.join(build, probe.pk == build.bk).select('pk')
+
+    def check(cpu_plan, gpu_plan):
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True)
+        if reason == 'cpu_join':
+            assert not any('BroadcastHashJoin' in node.getClass().getSimpleName()
+                           for node in nodes), gpu_plan.toString()
+        for node in nodes:
+            if node.getClass().getSimpleName() == 'GpuBroadcastExchangeExec':
+                assert_metric_unset_or_zero(node, 'collectTime')
+                assert_metric_unset_or_zero(node, 'driverlessStageFallbacks')
+
+    conf = dict(_converted_conf, **{
+        'spark.sql.adaptive.autoBroadcastJoinThreshold': '2048',
+        'spark.rapids.sql.driverlessBroadcast.admission.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.minProbeBytes': '0'})
+    if reason == 'cpu_join':
+        conf['spark.rapids.sql.exec.BroadcastHashJoinExec'] = 'false'
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=conf, gpu_plan_assertion=check, require_non_empty=True)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('build_rows', [4, 900])
+def test_driverless_admission_upstream_probe_with_aqe_readers(build_rows):
+    _require_ucx()
+
+    def query(spark):
+        probe = spark.range(10000, numPartitions=4).repartition(7).selectExpr('id AS pk')
+        build = spark.range(1000, numPartitions=4).where(f'id < {build_rows}').selectExpr(
+            'id AS bk')
+        return probe.join(build, probe.pk == build.bk).select('pk')
+
+    def check(cpu_plan, gpu_plan):
+        assert 'Defer' not in gpu_plan.initialPlan().toString(), gpu_plan.toString()
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True)
+        assert not any(node.getClass().getSimpleName() in ('DeferExec', 'GpuDeferExec')
+                       for node in nodes), gpu_plan.toString()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_converted_conf, **{
+            'spark.sql.adaptive.autoBroadcastJoinThreshold': '2048',
+            'spark.sql.adaptive.coalescePartitions.enabled': 'true',
+            'spark.sql.adaptive.localShuffleReader.enabled': 'true',
+            'spark.rapids.sql.driverlessBroadcast.admission.enabled': 'true',
+            'spark.rapids.sql.aqe.probeDeferral.enabled': 'true',
+            'spark.rapids.sql.aqe.probeDeferral.minProbeBytes': '0'}),
+        gpu_plan_assertion=check, require_non_empty=True)
+
+
+@ignore_order(local=True)
+def test_driverless_admission_naturally_gated_q2_shape():
+    _require_ucx()
+
+    def query(spark):
+        partsupp = spark.range(10000, numPartitions=4).selectExpr(
+            'id AS ps_partkey', 'id AS ps_suppkey')
+        supplier = spark.range(1000, numPartitions=4).where('id < 4').selectExpr(
+            'id AS s_suppkey')
+        part = spark.range(1001, numPartitions=4).where('id < 4').selectExpr(
+            'id AS p_partkey')
+        inner = partsupp.join(supplier, partsupp.ps_suppkey == supplier.s_suppkey).select(
+            'ps_partkey')
+        return inner.join(part, inner.ps_partkey == part.p_partkey).select('ps_partkey')
+
+    def check(cpu_plan, gpu_plan):
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True)
+        assert not any(node.getClass().getSimpleName() in ('DeferExec', 'GpuDeferExec')
+                       for node in nodes), gpu_plan.toString()
+        native = [node for node in nodes
+                  if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec'
+                  and node.joinType().toString() == 'Inner']
+        assert len(native) == 2, gpu_plan.toString()
+        # Each native join replaces its broadcast stage with the reused build exchange.
+        shuffle_ids = {node.shuffleId() for node in nodes
+                       if node.getClass().getSimpleName() == 'GpuShuffleExchangeExec'}
+        admitted_ids = set()
+        for join in native:
+            exchange = join.fallbackBroadcast()
+            assert plan_metric(join, 'executorBuilds') > 0
+            assert plan_metric(exchange, 'driverlessDirectReuses') == 1
+            assert_metric_unset_or_zero(exchange, 'driverlessReuseGateRejections')
+            assert_metric_unset_or_zero(exchange, 'collectTime')
+            assert_metric_unset_or_zero(exchange, 'driverlessStageFallbacks')
+            admitted = exchange.admittedDriverlessShuffle().get()
+            assert admitted.outputPartitioning().numPartitions() == 1, gpu_plan.toString()
+            assert admitted.shuffleId() in shuffle_ids, gpu_plan.toString()
+            admitted_ids.add(admitted.shuffleId())
+        assert shuffle_ids == admitted_ids, gpu_plan.toString()
+
+    conf = dict(_converted_conf, **{
+        'spark.sql.adaptive.autoBroadcastJoinThreshold': '2048',
+        'spark.sql.adaptive.coalescePartitions.enabled': 'false',
+        'spark.sql.adaptive.localShuffleReader.enabled': 'false',
+        'spark.rapids.sql.driverlessBroadcast.admission.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.enabled': 'true',
+        'spark.rapids.sql.aqe.probeDeferral.minProbeBytes': '0'})
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=conf, gpu_plan_assertion=check, require_non_empty=True)

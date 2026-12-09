@@ -1053,6 +1053,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isDriverlessBroadcastEnabled: Boolean = get(DRIVERLESS_BROADCAST_ENABLED)
 
+  lazy val isDriverlessBroadcastDirectReuseEnabled: Boolean =
+    get(DRIVERLESS_BROADCAST_DIRECT_REUSE_ENABLED)
+
+  lazy val driverlessBroadcastDirectReuseMaxBlocks: Long =
+    get(DRIVERLESS_BROADCAST_DIRECT_REUSE_MAX_BLOCKS)
+
+  lazy val driverlessBroadcastDirectReuseMinAvgBlockBytes: Long =
+    get(DRIVERLESS_BROADCAST_DIRECT_REUSE_MIN_AVG_BLOCK_BYTES)
+
   lazy val shuffleCompressionLz4ChunkSize: Long = get(SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE)
 
   lazy val shuffleCompressionZstdChunkSize: Long = get(SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE)

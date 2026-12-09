@@ -546,6 +546,28 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     }
   }
 
+  test("Driverless-only admission rejects late standard fallback before starting collection") {
+    session.withActive {
+      val child = EmptyColumnarPlan()
+      val cpu = BroadcastExchangeExec(IdentityBroadcastMode, child)
+      val exchange = GpuBroadcastExchangeExec(IdentityBroadcastMode, child)(cpu)
+      exchange.setTagValue(AqeBroadcastAdmissionRule.required, true)
+      val started = new AtomicInteger()
+      val pending = new GpuBroadcastExchangeExecBase.BroadcastFuture[Broadcast[Any]]
+      val fallback = new ControlledExchange(child, cpu, pending, () => {
+        started.incrementAndGet()
+        ()
+      })
+      val stage = new DriverlessBroadcastStage(exchange, session.sparkContext) {
+        override protected val standard: GpuBroadcastExchangeExec = fallback
+      }
+      val error = intercept[IllegalArgumentException](stage.standardBroadcast())
+      assert(error.getMessage.contains("Driverless-only"))
+      assert(started.get() == 0)
+      assert(stage.activeBroadcastFuture.isEmpty)
+    }
+  }
+
   test("AQE cancellation reaches a late standard fallback after token completion") {
     val enabledSession = session.newSession()
     enabledSession.conf.set("spark.rapids.sql.driverlessBroadcast.enabled", "true")

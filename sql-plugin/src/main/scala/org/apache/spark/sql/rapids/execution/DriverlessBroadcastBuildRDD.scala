@@ -21,24 +21,31 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import org.apache.spark.{Partition, ShuffleDependency, TaskContext}
 import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.execution.CoalescedPartitionSpec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, ShuffleReadSnapshotProvider}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-/** Keeps shuffle lineage while opening the payload reader only for an executor-cache miss. */
+/**
+ * Keeps shuffle lineage while opening the payload reader only for an executor-cache miss.
+ * Its single partition reads every reducer of the build shuffle, so the same RDD serves a
+ * one-partition repacked build and a directly reused multi-partition AQE build shuffle.
+ */
 private[execution] class DriverlessBroadcastBuildRDD(
     buildDependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
     exchangeMetrics: Map[String, SQLMetric],
     schema: StructType,
     output: Seq[Attribute],
     joinMetrics: Map[String, GpuMetric],
-    conf: RapidsConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics) {
+    conf: RapidsConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics,
+      Array(CoalescedPartitionSpec(0, buildDependency.partitioner.numPartitions))) {
 
   private val maxExecutors = conf.driverlessBroadcastMaxExecutors
   private val codecConfigs = TableCompressionCodec.makeCodecConfig(conf)
   private val maxDecompressBatchMemory = conf.shuffleCompressionMaxBatchMemory
   private val shuffleId = buildDependency.shuffleId
+  private val numReducers = buildDependency.partitioner.numPartitions
 
   // Consumers build executor-local replicas, so the shuffle producer must not attract
   // their tasks when the scheduler follows the join's narrow build dependency.
@@ -63,7 +70,7 @@ private[execution] class DriverlessBroadcastBuildRDD(
           case _ => throw new IllegalStateException(
             "Driverless broadcast requires a GPU shuffle reader with output identities")
         }
-        val identity = snapshot.buildIdentity(shuffleId)
+        val identity = snapshot.buildIdentity(shuffleId, numReducers)
         var builtHere = false
         val result = GpuShuffleEnv.getBroadcastCache.getOrBuild[ColumnarBatch](shuffleId, () => {
           DriverlessBroadcastPolicy.checkExecutorLimit(maxExecutors)

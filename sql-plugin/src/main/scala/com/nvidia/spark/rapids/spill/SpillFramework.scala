@@ -329,7 +329,7 @@ trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
   private[spill] var dev: Option[T]
 
   private[spill] override def spillable: Boolean = synchronized {
-    super.spillable && dev.isDefined
+    super.spillable && dev.isDefined && !spilling
   }
 
   protected def releaseDeviceResource(): Unit = {

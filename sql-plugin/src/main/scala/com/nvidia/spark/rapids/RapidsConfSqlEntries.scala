@@ -55,6 +55,125 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .checkValue(_ > 0, "must be positive")
     .createWithDefault(32)
 
+  val DRIVERLESS_BROADCAST_DIRECT_REUSE_ENABLED =
+    conf("spark.cudf.sql.driverlessBroadcast.directShuffleReuse.enabled")
+      .doc("When AQE converts a shuffled join to a driverless broadcast join and the build " +
+        "shuffle is already materialized, let each executor read every partition of that " +
+        "shuffle instead of repacking it into one partition with a second shuffle. Applies " +
+        "only with AQE enabled; without AQE the build is planned as one partition directly. " +
+        "The maxBlocks and minAvgBlockBytes settings decide when the read is too fragmented.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
+  val DRIVERLESS_BROADCAST_DIRECT_REUSE_MAX_BLOCKS =
+    conf("spark.cudf.sql.driverlessBroadcast.directShuffleReuse.maxBlocks")
+      .doc("Reuse the build shuffle directly when mappers times non-empty partitions is at " +
+        "most this value. Every executor replica reads that many shuffle blocks.")
+      .internal()
+      .longConf
+      .checkValue(_ >= 0, "must not be negative")
+      .createWithDefault(1024)
+
+  val DRIVERLESS_BROADCAST_DIRECT_REUSE_MIN_AVG_BLOCK_BYTES =
+    conf("spark.cudf.sql.driverlessBroadcast.directShuffleReuse.minAvgBlockBytes")
+      .doc("Also reuse the build shuffle directly when its average block, estimated as " +
+        "shuffle bytes divided by mappers times non-empty partitions, is at least this size.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(1024L * 1024)
+
+  val DRIVERLESS_BROADCAST_ADMISSION_ENABLED =
+    conf("spark.cudf.sql.driverlessBroadcast.admission.enabled")
+      .doc("Admit AQE shuffle-to-broadcast conversions only for Driverless builds. " +
+        "Reject oversized or ineligible builds before join selection. An admitted build " +
+        "cannot fall back to driver-collected broadcast. Requires Spark 3.3.2 or later.")
+      .internal().booleanConf.createWithDefault(false)
+
+  val DRIVERLESS_BROADCAST_MEMORY_BUDGET_ENABLED =
+    conf("spark.cudf.sql.driverlessBroadcast.memoryBudget.enabled")
+      .doc("Limit cumulative Driverless replicas visible in the current AQE query plan. " +
+        "Planning-time admission only; does not reserve executor memory across queries.")
+      .internal().booleanConf.createWithDefault(false)
+
+  val DRIVERLESS_BROADCAST_MAX_TOTAL_BYTES =
+    conf("spark.cudf.sql.driverlessBroadcast.maxTotalBytes")
+      .doc("Per-query replica budget, or -1 to use executor startup capacity estimates.")
+      .internal().bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= -1, "must be -1 or nonnegative").createWithDefault(-1L)
+
+  val DRIVERLESS_BROADCAST_MAX_MEMORY_FRACTION =
+    conf("spark.cudf.sql.driverlessBroadcast.maxMemoryFraction")
+      .doc("Fraction of the smallest reported executor RMM pool used for planning admission.")
+      .internal().doubleConf
+      .checkValue(v => v > 0 && v <= 1, "must be in (0, 1]").createWithDefault(0.25)
+
+  val DRIVERLESS_BROADCAST_FALLBACK_MAX_TOTAL_BYTES =
+    conf("spark.cudf.sql.driverlessBroadcast.fallbackMaxTotalBytes")
+      .doc("Planning budget before executor startup capacity telemetry is available.")
+      .internal().bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "must be nonnegative").createWithDefault(4L * 1024 * 1024 * 1024)
+
+  val AQE_PROBE_DEFERRAL_ENABLED = conf("spark.cudf.sql.aqe.probeDeferral.enabled")
+    .doc("Defer an uncertain join's probe shuffle until its build finishes, staging eligible " +
+      "builds via a 1-partition SinglePartition exchange underneath their hash exchange in " +
+      "Wave 1 (with automatic Hash-First deferral fallback above the staging ceiling or when " +
+      "a non-staged consumer shares the build exchange). Requires Driverless admission, AQE, " +
+      "and exchange reuse. No standard broadcast route.")
+    .internal().booleanConf.createWithDefault(false)
+
+  val AQE_PROBE_DEFERRAL_MIN_RATIO =
+    conf("spark.cudf.sql.aqe.probeDeferral.minProbeToBuildRatio")
+      .doc("Minimum static probe-to-build byte ratio for build-first staging.")
+      .internal().doubleConf.checkValue(v => v >= 1 && !v.isInfinity, "must be finite and >= 1")
+      .createWithDefault(10.0)
+
+  val AQE_PROBE_DEFERRAL_MIN_PROBE_BYTES =
+    conf("spark.cudf.sql.aqe.probeDeferral.minProbeBytes")
+      .doc("Minimum static probe size for build-first staging.")
+      .internal().bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "must be nonnegative").createWithDefault(1024L * 1024 * 1024)
+
+  val AQE_PROBE_DEFERRAL_MAX_BUILD_BYTES =
+    conf("spark.cudf.sql.aqe.probeDeferral.maxBuildBytes")
+      .doc("Absolute static build ceiling, including unestimable filters.")
+      .internal().bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "must be nonnegative").createWithDefault(500L * 1024 * 1024 * 1024)
+
+  val AQE_PROBE_DEFERRAL_MAX_THRESHOLD_MULTIPLE =
+    conf("spark.cudf.sql.aqe.probeDeferral.maxBuildThresholdMultiple")
+      .doc("Maximum static build size relative to the broadcast limit for estimable filters.")
+      .internal().doubleConf.checkValue(v => v >= 1 && !v.isInfinity, "must be finite and >= 1")
+      .createWithDefault(32.0)
+
+  val AQE_PRE_PARTITION_STAGING_NATURALLY_GATED_ENABLED =
+    conf("spark.cudf.sql.aqe.probeDeferral.prePartitionStaging.stageNaturallyGatedBuilds")
+      .doc("When probe deferral is enabled, also stage build sides of joins whose probe is " +
+        "already blocked by unmaterialized upstream exchanges or query stages, without " +
+        "inserting a DeferExec gate.")
+      .internal().booleanConf.createWithDefault(true)
+
+  val AQE_PRE_PARTITION_STAGING_MAX_BUILD_BYTES =
+    conf("spark.cudf.sql.aqe.probeDeferral.prePartitionStaging.maxBuildBytes")
+      .doc("Maximum static build byte size eligible for pre-partition build staging. Builds " +
+        "above this ceiling remain on Hash-First probe deferral to bound Wave-2 fallback memory.")
+      .internal().bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "must be nonnegative").createWithDefault(32L * 1024 * 1024 * 1024)
+
+  val AQE_PRE_PARTITION_STAGING_MAX_THRESHOLD_MULTIPLE =
+    conf("spark.cudf.sql.aqe.probeDeferral.prePartitionStaging.maxThresholdMultiple")
+      .doc("Maximum static build size relative to the broadcast limit for pre-partition build " +
+        "staging on estimable filters. Waived for unestimable filters up to maxBuildBytes.")
+      .internal().doubleConf.checkValue(v => v >= 1 && !v.isInfinity, "must be finite and >= 1")
+      .createWithDefault(8.0)
+
+  val AQE_PRE_PARTITION_STAGING_MAX_FALLBACK_READ_TASKS =
+    conf("spark.cudf.sql.aqe.probeDeferral.prePartitionStaging.maxFallbackReadTasks")
+      .doc("Maximum parallel reader tasks when hash-partitioning a pre-partitioned build stage " +
+        "on shuffle fallback or extreme-mapper repack.")
+      .internal().integerConf.checkValue(_ > 0, "must be positive").createWithDefault(512)
+
   val SQL_ENABLED = conf("spark.cudf.sql.enabled")
     .doc("Enable (true) or disable (false) sql operations on the GPU")
     .commonlyUsed()

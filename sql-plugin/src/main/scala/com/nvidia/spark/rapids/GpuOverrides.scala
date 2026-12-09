@@ -1338,7 +1338,8 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     // roots, not GPU decisions, so apply it before `tryOverride` takes its fallback clone:
     // a suppressed planning failure must not drop it.
     GpuTransitionOverrides.tagAqeQueryStageExchanges(sparkPlan)
-    GpuOverrideUtil.tryOverride { plan =>
+    AqeBroadcastAdmissionRule.markRequiredBuilds(sparkPlan)
+    val prepared = GpuOverrideUtil.tryOverride { plan =>
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
       val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
@@ -1346,6 +1347,8 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
     }(sparkPlan)
+    AqeBroadcastAdmissionRule.validatePreparedBuilds(prepared)
+    prepared
   }
 }
 
@@ -1355,9 +1358,11 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   // gets called once for each query stage (where a query stage is an `Exchange`).
   override def apply(sparkPlan: SparkPlan): SparkPlan =
     GpuOverrideUtil.withActiveSession(sparkSession) {
-      GpuOverrideUtil.tryOverride { plan =>
+      val converted = GpuOverrideUtil.tryOverride { plan =>
         applyWithContext(plan, None)
       }(sparkPlan)
+      AqeBroadcastAdmissionRule.validateConvertedBuilds(converted)
+      converted
     }
 
   private[rapids] def applyWithContext(
@@ -1367,7 +1372,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
         t => f"Plan conversion to the GPU took $t%.2f ms") {
-        var updatedPlan = updateForAdaptivePlan(plan, conf)
+        var updatedPlan = updateForAdaptivePlan(DeferProbeRule.removeCompleted(plan), conf)
         updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
         updatedPlan = applyOverrides(updatedPlan, conf)
         if (conf.logQueryTransformations) {
@@ -1393,6 +1398,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       // AQE can cause Spark to inject undesired CPU shuffles into the plan because GPU and CPU
       // distribution expressions are not semantically equal.
       var newPlan = GpuOverrides.removeExtraneousShuffles(plan, conf)
+      newPlan = BuildStaging.expandBuildStagingReads(newPlan, conf)
 
       // Some Spark implementations are caching CPU exchanges for reuse which can be problematic
       // when the RAPIDS Accelerator replaces the original exchange.

@@ -125,6 +125,10 @@ private[rapids] object GpuExecOverrides {
               s"${SQLConf.SORT_BEFORE_REPARTITION.key} is true"),
         TypeSig.all),
       ShuffleExchangeExecConstructorRuleMeta),
+    exec[DeferExec](
+      "AQE build-first probe scheduling gate",
+      ExecChecks(TypeSig.all, TypeSig.all),
+      (plan, conf, parent, rule) => new GpuDeferMeta(plan, conf, parent, rule)),
     exec[UnionExec](
       "The backend for the union operator",
       ExecChecks((TypeSig.commonCudfTypes + TypeSig.NULL + TypeSig.DECIMAL_128 +

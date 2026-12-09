@@ -28,7 +28,7 @@ import org.apache.commons.lang3.reflect.MethodUtils
 import org.apache.spark.{SPARK_BRANCH, SPARK_BUILD_DATE, SPARK_BUILD_USER, SPARK_REPO_URL, SPARK_REVISION, SPARK_VERSION, SparkConf, SparkEnv}
 import org.apache.spark.api.plugin.{DriverPlugin, ExecutorPlugin}
 import org.apache.spark.api.resource.ResourceDiscoveryPlugin
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan, SparkStrategy}
@@ -345,6 +345,13 @@ object ShimLoader {
     val clz = ShimReflectionUtils.loadClass("com.nvidia.spark.rapids.ColumnarOverrideRules")
     val constructor = clz.getConstructor(classOf[SparkSession])
     constructor.newInstance(ss).asInstanceOf[ColumnarRule]
+  }
+
+  def injectAqeDriverlessRules(extensions: SparkSessionExtensions): Unit = {
+    val instance = ShimReflectionUtils.newInstanceOf[AnyRef](
+      "com.nvidia.spark.rapids.shims.AqeDriverlessRules")
+    instance.getClass.getMethod("inject", classOf[SparkSessionExtensions])
+      .invoke(instance, extensions)
   }
 
   def newGpuQueryStagePrepOverrides(ss: SparkSession): Rule[SparkPlan] = {

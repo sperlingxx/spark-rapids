@@ -439,7 +439,11 @@ abstract class GpuBroadcastExchangeExecBase(
       "fallbackBroadcastBytes" -> createSizeMetric(DEBUG_LEVEL, "fallback broadcast data size"),
       "driverlessStageTime" -> createNanoTimingMetric(ESSENTIAL_LEVEL,
         "driverless shuffle build time"),
-      "driverlessStageFallbacks" -> createMetric(ESSENTIAL_LEVEL, "driverless stage fallbacks"))
+      "driverlessStageFallbacks" -> createMetric(ESSENTIAL_LEVEL, "driverless stage fallbacks"),
+      "driverlessDirectReuses" -> createMetric(MODERATE_LEVEL,
+        "driverless builds reading the AQE build shuffle directly"),
+      "driverlessReuseGateRejections" -> createMetric(MODERATE_LEVEL,
+        "driverless builds repacked because the build shuffle was fragmented"))
     else Map.empty[String, GpuMetric])
 
   override def outputPartitioning: Partitioning = BroadcastPartitioning(mode)
@@ -818,6 +822,9 @@ case class GpuBroadcastExchangeExec(
     admittedDriverlessBuild.map(_._1)
 
   override protected def prepareDriverlessBuild(): Option[Broadcast[Any]] = {
+    require(!getTagValue(AqeBroadcastAdmissionRule.required).contains(true) ||
+      driverlessStage.isDefined,
+      "AQE Driverless-only admission cannot materialize a standard broadcast")
     driverlessStage.flatMap { stage =>
       val start = System.nanoTime()
       try {

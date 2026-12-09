@@ -94,6 +94,8 @@ private[execution] object DriverlessBroadcastEligibility {
             }
             visit(build, inSubquery, gpuBuild = true)
             visit(stream, inSubquery)
+          case defer: DeferExec => visit(defer.probe, inSubquery, gpuBuild)
+          case defer: GpuDeferExec => visit(defer.probe, inSubquery, gpuBuild)
           case stage: QueryStageExec => visit(stage.plan, inSubquery, gpuBuild)
           case reused: ReusedExchangeExec => visit(reused.child, inSubquery, gpuBuild)
           case _ => node.children.foreach(visit(_, inSubquery))

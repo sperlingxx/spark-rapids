@@ -492,6 +492,9 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
 
   override def receive(msg: Any): AnyRef = {
     msg match {
+      case message: RapidsExecutorGpuMemoryMsg =>
+        ExecutorGpuMemoryRegistry.register(message)
+        null
       case m: FileCacheLocalityMsg =>
         // handleMsg should not block current thread
         FileCacheLocalityManager.get.handleMsg(m)
@@ -541,6 +544,8 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     RapidsPluginUtils.logPluginMode(conf)
     GpuCoreDumpHandler.driverInit(sc, conf)
     ProfilerOnDriver.init(sc, conf)
+    ExecutorGpuMemoryRegistry.clear()
+    sc.addSparkListener(ExecutorGpuMemoryRegistry)
 
     // Initialize ShuffleCleanupManager and listener for MULTITHREADED mode when:
     // 1. skipMerge is enabled
@@ -644,6 +649,10 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           // After the drain above, so pending executions still record.
           () => HistoryHeuristics.stop(),
           () => FileCacheLocalityManager.shutdown(),
+          () => {
+            Option(sc).foreach(_.removeSparkListener(ExecutorGpuMemoryRegistry))
+            ExecutorGpuMemoryRegistry.clear()
+          },
           // Shutdown listener first to trigger cleanup for any remaining jobs
           () => Option(shuffleCleanupListener).foreach(_.shutdown()),
           () => Option(ucxReclaimListener).foreach(_.shutdown()),
@@ -749,6 +758,10 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         logInfo("Initializing memory from Executor Plugin")
         GpuDeviceManager.initializeGpuAndMemory(pluginContext.resources().asScala.toMap, conf,
           numCores)
+        if (conf.get(RapidsConf.DRIVERLESS_BROADCAST_MEMORY_BUDGET_ENABLED)) {
+          pluginContext.send(RapidsExecutorGpuMemoryMsg(pluginContext.executorID(),
+            GpuDeviceManager.getMemorySize, Cuda.memGetInfo().total))
+        }
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           GpuShuffleEnv.initShuffleManager()
         }

@@ -153,6 +153,47 @@ class ExecutorBroadcastCacheSuite extends AnyFunSuite {
     }
   }
 
+  test("all-reducer snapshots share mapper identities and detect changed map attempts") {
+    val a = BlockManagerId("a", "host-a", 1000)
+    val b = BlockManagerId("b", "host-b", 1001)
+
+    def snapshot(attempt: Long): ShuffleReadSnapshot = {
+      ShuffleReadSnapshot(Vector(
+        a -> Vector((ShuffleBlockId(42, attempt, 0), 10L, 0),
+          (ShuffleBlockId(42, attempt, 2), 20L, 0)),
+        b -> Vector((ShuffleBlockId(42, 1002L, 1), 30L, 1))))
+    }
+
+    val original = snapshot(1001L)
+    val expected = BroadcastBuildIdentity(Seq(
+      BroadcastBuildIdentity.MapOutput(0, 1001L, a),
+      BroadcastBuildIdentity.MapOutput(1, 1002L, b)))
+    assert(original.buildIdentity(42, 3) == expected)
+    assert(original.copy(blocks = original.blocks.reverse).buildIdentity(42, 3) == expected)
+    // A recomputed mapper gets a new attempt id and therefore a new cache identity.
+    assert(snapshot(1101L).buildIdentity(42, 3) != expected)
+    intercept[IllegalArgumentException] {
+      original.buildIdentity(42, 2)
+    }
+    intercept[IllegalArgumentException] {
+      original.buildIdentity(43, 3)
+    }
+    intercept[IllegalArgumentException] {
+      original.buildIdentity(42, 0)
+    }
+    intercept[IllegalArgumentException] {
+      ShuffleReadSnapshot(original.blocks ++ original.blocks).buildIdentity(42, 3)
+    }
+    // Two attempts or locations for one mapper cannot form one consistent build.
+    Seq(a, b).foreach { location =>
+      intercept[IllegalArgumentException] {
+        ShuffleReadSnapshot(original.blocks :+ (location -> Vector(
+          (ShuffleBlockId(42, 1101L, 1), 10L, 0)))).buildIdentity(42, 3)
+      }
+    }
+    assert(ShuffleReadSnapshot(Vector.empty).buildIdentity(42, 3) == BroadcastBuildIdentity.empty)
+  }
+
   test("consumers share one build and keep independent references after invalidation") {
     val cache = new ExecutorBroadcastCache[Value](_.release())
     val value = new Value

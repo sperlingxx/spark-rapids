@@ -29,7 +29,8 @@ import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ReusedExcha
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
- * Each consumer reads reducer zero, containing all mapper shards, through GPU shuffle.
+ * Each consumer reads every reducer of the build shuffle through GPU shuffle: one repacked
+ * partition, or all partitions of a directly reused AQE build shuffle.
  * The saved broadcast is not a child: preparing this plan must not collect its payload at
  * the driver. It retains AQE stage metadata; a standard AQE consumer resolves its payload
  * through the original exchange. Materialized AQE shuffles stay behind a reuse wrapper.

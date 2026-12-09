@@ -10,3 +10,9 @@
 # layout so the shim classloader resolves GpuOverrides from the selected shim.
 com/nvidia/spark/rapids/ColumnarOverrideRules*.class
 com/nvidia/spark/rapids/GpuQueryStagePrepOverrides*.class
+
+# AQE rule factories and callers resolve the selected GPU exchange and override implementations.
+org/apache/spark/sql/rapids/execution/AqeBroadcastAdmissionRule*.class
+org/apache/spark/sql/rapids/execution/DeferProbeRule*.class
+org/apache/spark/sql/rapids/execution/GpuDeferMeta*.class
+org/apache/spark/sql/rapids/execution/BuildStaging*.class
