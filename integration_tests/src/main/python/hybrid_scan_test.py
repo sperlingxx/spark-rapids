@@ -826,6 +826,74 @@ def test_hybrid_scan_partitioned_read(spark_tmp_path, reader_confs):
         conf=reader_confs)
 
 
+@pytest.mark.skipif(os.environ.get('RUN_HYBRID_STRING_OVERFLOW') != '1',
+                    reason='opt-in regression decodes more than 2 GiB of strings')
+@pytest.mark.parametrize('gds_mode', ['OFF', 'ON'], ids=['host', 'real_gds'])
+@ignore_order
+def test_hybrid_scan_chunked_string_overflow(spark_tmp_path, gds_mode):
+    """One file exceeds the old string-column limit; only per-row digests reach the driver.
+
+    Run each mode alone in a fresh JVM because KvikIO/GDS configuration is process-wide.
+    The GDS variant requires local storage and disables cuFile's internal host fallback.
+    """
+    rows, string_bytes = 32769, 65536
+    assert rows * string_bytes > 2 ** 31 - 1
+    if gds_mode == 'ON':
+        assert os.environ.get('CUFILE_ALLOW_COMPAT_MODE') == 'false'
+    data_path = spark_tmp_path + '/HYBRID_STRING_OVERFLOW'
+    with_cpu_session(lambda spark: spark.range(0, rows, 1, 1).selectExpr(
+        'id', "rpad(concat(cast(id AS STRING), ':'), {}, 'x') AS payload".format(string_bytes)
+    ).write.option('parquet.block.size', 32 * 1024 * 1024)
+        .option('parquet.page.size', 1024 * 1024)
+        .option('parquet.enable.dictionary', 'false').parquet(data_path))
+    local_paths = with_cpu_session(lambda spark: _local_paths(spark, data_path))
+    if gds_mode == 'ON':
+        assert local_paths is not None and len(local_paths) == 1
+        for path in local_paths:
+            if os.path.exists(_checksum_file(path)):
+                os.remove(_checksum_file(path))
+
+    def check(cpu_plan, gpu_plan):
+        scans = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True,
+                                                    deduplicate=True)
+                 if node.getClass().getSimpleName() in
+                 ('GpuFileSourceScanExec', 'GpuBatchScanExec')]
+        assert len(scans) == 1, str(gpu_plan)
+        scan = scans[0]
+        batches = plan_metric(scan, 'numOutputBatches')
+        assert plan_metric(scan, 'hybridScanSplits') == 1
+        assert plan_metric(scan, 'numOutputRows') == rows
+        assert batches > 1, 'the oversized file did not produce multiple native chunks'
+        assert batches > plan_metric(scan, 'rowGroupsFetched') > 0, \
+            'no row group was forced to span output chunks'
+        if gds_mode == 'ON':
+            assert plan_metric(scan, 'hybridScanGdsFallbackSplits') == 0
+            assert plan_metric(scan, 'hybridScanNativeHostBytesRead') == 0
+            device_bytes = plan_metric(scan, 'hybridScanDeviceBytesRead')
+            # All columns, no filter: one aligned fetch cannot exceed the whole file. Reading
+            # the same compressed input for each output chunk would exceed this bound.
+            assert 0 < device_bytes <= os.path.getsize(local_paths[0])
+        print('Overflow scan metrics:', scan.metrics().toString())
+        print('Overflow GPU plan:', gpu_plan.toString())
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path).selectExpr(
+            'id', 'length(payload) AS string_bytes', 'md5(payload) AS digest'),
+        conf=hybrid_mt_conf(**{
+            'spark.rapids.sql.reader.chunked': 'true',
+            'spark.rapids.sql.batchSizeBytes': '64m',
+            'spark.sql.files.maxPartitionBytes': '4g',
+            'spark.sql.files.minPartitionNum': '1',
+            'spark.sql.files.maxPartitionNum': '1',
+            'spark.sql.parquet.columnarReaderBatchSize': '128',
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.cudf.sql.driverlessBroadcast.enabled': 'true',
+            'spark.cudf.sql.reader.gpuDirectStorage.mode': gds_mode,
+        }),
+        require_non_empty=True, gpu_plan_assertion=check)
+
+
 _missing_col_schema = 'added_int INT, sorted_int INT, filter_int INT'
 
 
