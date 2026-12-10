@@ -16,9 +16,11 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import com.nvidia.spark.rapids.{DateTimeRebaseCorrected, DateTimeRebaseException, DateTimeRebaseLegacy, DateTimeRebaseMode}
+import com.nvidia.spark.rapids.{DateTimeRebaseCorrected, DateTimeRebaseException, DateTimeRebaseLegacy, DateTimeRebaseMode, RapidsConf}
+import org.apache.hadoop.conf.Configuration
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
 
@@ -77,6 +79,26 @@ class HybridScanEligibilitySuite extends AnyFunSuite {
     assert(!isEligible(useFieldId = true))
     assert(!isEligible(ignoreCorruptFiles = true))
     assert(!isEligible(decryptionConfigured = true))
+  }
+
+  test("only the MULTITHREADED factory opts in to hybrid chunking") {
+    val conf = new RapidsConf(Map(
+      RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key -> "true",
+      RapidsConf.TEST_PARQUET_HYBRID_SCAN_FAIL_ON_FALLBACK.key -> "true"))
+
+    def config(chunked: Boolean, supported: Boolean): Option[HybridScanConfig] = {
+      HybridScanPipeline.configFor(conf, new SQLConf, new Configuration(false),
+        hybridScanAllowed = true, flatSchema, Array.empty, chunked,
+        CpuCompressionConfig.disabled(), useFieldId = false, supportsChunking = supported)
+    }
+
+    assert(config(chunked = true, supported = true).isDefined)
+    assert(config(chunked = false, supported = true).isDefined)
+    assert(config(chunked = false, supported = false).isDefined)
+    val error = intercept[IllegalStateException] {
+      config(chunked = true, supported = false)
+    }
+    assert(error.getMessage.contains("chunked"))
   }
 
   test("a read with no columns is not eligible") {

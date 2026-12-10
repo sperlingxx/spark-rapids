@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids.parquet
 import java.io.FileNotFoundException
 import java.net.URI
 
-import ai.rapids.cudf.{ByteRange, HostMemoryBuffer, Table}
+import ai.rapids.cudf.{ByteRange, HostMemoryBuffer}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric.{BUFFER_TIME, FILTER_TIME, HYBRID_SCAN_FOOTER_PARSE_TIME}
@@ -44,7 +44,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * pool thread parses the footer, prunes the split's row groups on statistics with the pushed
  * filter and fetches the surviving column chunks into host memory. The task thread then prunes
  * those with the filter's dictionaries, which needs the GPU a pool thread may not touch, and
- * decodes what survives into one batch per file.
+ * decodes what survives into one batch per file, or native output chunks when chunking is enabled.
  *
  * With GPUDirect Storage in ON mode, a pool thread still parses the footer and prunes on
  * statistics, but leaves the column chunks unfetched when they can be read straight to the
@@ -62,6 +62,9 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     readFooter: (PartitionedFile, Configuration) => HostMemoryBuffer,
     maxReadBatchSizeRows: Integer,
     maxReadBatchSizeBytes: Long,
+    useChunkedReader: Boolean,
+    targetBatchSizeBytes: Long,
+    maxChunkedReaderMemoryUsageSizeBytes: Long,
     maxGpuColumnSizeBytes: Long,
     partitionSchema: StructType,
     poolConf: ThreadPoolConf,
@@ -78,6 +81,15 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   private val pipeline = new HybridScanPipeline(context)
   private val filterTime = context.execMetrics.getOrElse(FILTER_TIME, NoopMetric)
   private val bufferTime = context.execMetrics.getOrElse(BUFFER_TIME, NoopMetric)
+  private var pendingBatches: GpuColumnarBatchIterator = EmptyGpuColumnarBatchIterator
+
+  override def close(): Unit = {
+    // The base reader drops batchIter without closing it. Own cached and partition-split outputs.
+    withResource(pendingBatches) { _ =>
+      pendingBatches = EmptyGpuColumnarBatchIterator
+      super.close()
+    }
+  }
 
   /** A pool thread's result, with its partial metric counts for the task thread to add. */
   private trait HybridResult extends HostMemoryBuffersWithMetaDataBase {
@@ -157,23 +169,42 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   override def readBatches(fileBufsAndMeta: HostMemoryBuffersWithMetaDataBase):
       Iterator[ColumnarBatch] = fileBufsAndMeta match {
     case result @ (_: HybridFileResult | _: HybridDeviceFileResult) =>
-      // The whole file decodes eagerly into one batch, so its host buffers are closed here.
+      // Both modes finish decoding before returning, so no native state crosses downstream work.
       currentFileHostBuffers = None
-      val table = withResource(result) { r =>
+      val batches = withResource(result) { r =>
         r match {
           case hostResult: HybridFileResult => decodeResult(hostResult)
           case deviceResult: HybridDeviceFileResult => decodeDeviceResult(deviceResult)
         }
       }
-      val colTypes = context.readDataSchema.fields.map(_.dataType)
-      val batchIter: Iterator[ColumnarBatch] = table match {
-        case Some(t) => Iterator.single(withResource(t)(GpuColumnVector.from(_, colTypes)))
-        case None => Iterator.empty
+      pendingBatches = new GpuColumnarBatchIterator(true) {
+        private var partitioned: GpuColumnarBatchIterator = EmptyGpuColumnarBatchIterator
+
+        override def hasNext: Boolean = closeOnExcept(this) { _ =>
+          val more = partitioned.hasNext || batches.hasNext
+          if (!more) {
+            close()
+          }
+          more
+        }
+
+        override def next(): ColumnarBatch = closeOnExcept(this) { _ =>
+          if (!hasNext) {
+            throw new NoSuchElementException()
+          }
+          if (!partitioned.hasNext) {
+            partitioned.close()
+            partitioned = BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batches.next(),
+              result.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
+          }
+          partitioned.next()
+        }
+
+        override def doClose(): Unit = {
+          withResource(batches) { _ => partitioned.close() }
+        }
       }
-      batchIter.flatMap { batch =>
-        BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
-          result.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
-      }
+      pendingBatches
     case _ => throw new RuntimeException("Wrong HostMemoryBuffersWithMetaData")
   }
 
@@ -343,7 +374,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   }
 
   /** Decode a pool thread's result on the task thread. The result stays the caller's to close. */
-  private def decodeResult(result: HybridFileResult): Option[Table] = {
+  private def decodeResult(result: HybridFileResult): GpuColumnarBatchIterator = {
     val spillBuffer = result.chunkBuffer
     // While waiting for the task, the footer and chunks may have been moved to disk to free host
     // memory. Reading them back allocates host memory again, which can fail while it is still
@@ -373,7 +404,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    * Decode a result whose column chunks a pool thread left for the device, reading them here on
    * the task thread. The result stays the caller's to close.
    */
-  private def decodeDeviceResult(result: HybridDeviceFileResult): Option[Table] = {
+  private def decodeDeviceResult(result: HybridDeviceFileResult): GpuColumnarBatchIterator = {
     val footer = bufferTime.ns {
       withRetryNoSplit[HostMemoryBuffer] {
         result.footer.getDataHostBuffer()
@@ -398,7 +429,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    */
   private def decodeFetched(
       footer: HostMemoryBuffer,
-      fetched: FetchedColumnChunks): Option[Table] = {
+      fetched: FetchedColumnChunks): GpuColumnarBatchIterator = {
     val ast = closeOnExcept(fetched) { _ =>
       context.scanFilters.ast.map(HybridScanPipeline.compileFilter)
     }
@@ -412,12 +443,25 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         val pruned = filterTime.ns {
           pipeline.pruneFetchedWithDictionaries(reader, ast, fetched)
         }
-        val table = pruned.flatMap(pipeline.materializeFetched(reader, ast, _))
-        if (table.isEmpty) {
+        val batches = pruned match {
+          case Some(chunks) if useChunkedReader =>
+            pipeline.materializeFetchedChunked(
+              () => HybridScanPipeline.openReader(footer, parquetOptions, NoopMetric),
+              ast, chunks, targetBatchSizeBytes, maxChunkedReaderMemoryUsageSizeBytes)
+          case _ =>
+            pruned.flatMap(pipeline.materializeFetched(reader, ast, _)) match {
+              case Some(table) => withResource(table) { t =>
+                new SingleGpuColumnarBatchIterator(
+                  GpuColumnVector.from(t, context.readDataSchema.fields.map(_.dataType)))
+              }
+              case None => EmptyGpuColumnarBatchIterator
+            }
+        }
+        if (!batches.hasNext) {
           // Nothing goes downstream, so don't hold the GPU while the next file is fetched.
           GpuSemaphore.releaseIfNecessary(TaskContext.get())
         }
-        table
+        batches
       }
     }
   }

@@ -18,11 +18,16 @@ package com.nvidia.spark.rapids.parquet
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{Cuda, DeviceMemoryBuffer, HostMemoryBuffer}
+import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, HybridScanReader, Table}
+import com.nvidia.spark.rapids.{GpuColumnVector, GpuMetric, LocalGpuMetric, RangeInputBatching, RapidsConf, RmmSparkRetrySuiteBase}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.RmmSparkRetrySuiteBase
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuSplitAndRetryOOM, RmmSpark}
+import org.mockito.ArgumentMatchers.{any, anyLong}
+import org.mockito.Mockito.{doAnswer, mock, verify, when}
+
+import org.apache.spark.TaskKilledException
+import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 
 class HybridScanStageOnDeviceSuite extends RmmSparkRetrySuiteBase {
   // Each buffer is its own host allocation, so a pack of CHUNK bytes holds exactly one of them.
@@ -146,6 +151,101 @@ class HybridScanStageOnDeviceSuite extends RmmSparkRetrySuiteBase {
           }
         }
         assert(calls == 1)
+      }
+    }
+  }
+
+  Seq("all", "early close", "retry", "failure", "cancellation", "range input").foreach { mode =>
+    test(s"chunked drain owns inputs and partial outputs on $mode") {
+      val schema = StructType(Seq(StructField("a", IntegerType)))
+      val metrics: Map[String, GpuMetric] = Map(GpuMetric.NUM_OUTPUT_BATCHES -> new LocalGpuMetric)
+      val pipeline = new HybridScanPipeline(HybridScanContext(schema,
+        new HybridScanFilters(schema, true, Array.empty), 1.0, 2 * CHUNK, CHUNK,
+        metrics, RapidsConf.GpuDirectStorageMode.OFF))
+      val readers = ArrayBuffer[HybridScanReader]()
+      val outputs = ArrayBuffer[ColumnVector]()
+      val inputs = ArrayBuffer[DeviceMemoryBuffer]()
+      val error = mode match {
+        case "retry" => new GpuRetryOOM("after two native chunks")
+        case "cancellation" => new TaskKilledException("chunked decode cancelled")
+        case _ => new IllegalStateException("after two native chunks")
+      }
+      var injected = false
+
+      def newReader(): HybridScanReader = {
+        // A fresh attempt must have discarded all outputs of the abandoned attempt.
+        assert(outputs.forall(_.getRefCount == 0))
+        val reader = mock(classOf[HybridScanReader])
+        readers += reader
+        var produced = 0
+        doAnswer { invocation =>
+          inputs ++= invocation.getArgument[Array[DeviceMemoryBuffer]](3)
+          null
+        }.when(reader).setupChunkingForAllColumns(anyLong(), anyLong(),
+          any[Array[Int]](), any[Array[DeviceMemoryBuffer]]())
+        when(reader.hasNextTableChunk()).thenAnswer { _ =>
+          assert(inputs.nonEmpty && inputs.forall(_.getRefCount > 0))
+          if (produced == 2 && !injected &&
+              Seq("retry", "failure", "cancellation").contains(mode)) {
+            injected = true
+            throw error
+          }
+          produced < 4
+        }
+        when(reader.materializeAllColumnsChunk()).thenAnswer { _ =>
+          val table = withResource(ColumnVector.fromInts(2 * produced, 2 * produced + 1)) { col =>
+            new Table(col)
+          }
+          outputs += table.getColumn(0)
+          produced += 1
+          table
+        }
+        reader
+      }
+
+      HybridScanPipeline.init(1)
+      try {
+        withResource(filledChunks(2)) { host =>
+          val fetched = new FetchedColumnChunks(Array(0),
+            host.safeMap(c => c.slice(0, c.getLength)))
+
+          def drain(): Unit = {
+            val output = RangeInputBatching.withRangeInput(enabled = mode == "range input") {
+              pipeline.materializeFetchedChunked(() => newReader(), None, fetched, CHUNK, 2 * CHUNK)
+            }
+            withResource(output) { batches =>
+              assert(fetched.isClosed)
+              assert(inputs.forall(_.getRefCount == 0))
+              readers.foreach(r => verify(r).close())
+              val values = ArrayBuffer[Int]()
+              while (batches.hasNext && (mode != "early close" || values.isEmpty)) {
+                withResource(batches.next()) { batch =>
+                  withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { col =>
+                    (0 until batch.numRows()).foreach(i => values += col.getInt(i))
+                  }
+                }
+              }
+              assert(values.toSeq == (if (mode == "early close") Seq(0, 1) else 0 until 8))
+              assert(metrics(GpuMetric.NUM_OUTPUT_BATCHES).value == 4)
+            }
+          }
+
+          if (mode == "failure" || mode == "cancellation") {
+            val thrown = intercept[RuntimeException] { drain() }
+            assert(thrown eq error)
+            assert(metrics(GpuMetric.NUM_OUTPUT_BATCHES).value == 0)
+          } else {
+            drain()
+          }
+          assert(readers.size == (if (mode == "retry") 2 else 1))
+          readers.foreach(r => verify(r).close())
+          assert(fetched.isClosed)
+          assert(inputs.nonEmpty && inputs.forall(_.getRefCount == 0))
+          assert(outputs.nonEmpty && outputs.forall(_.getRefCount == 0))
+          assert(host.forall(_.getRefCount == 1))
+        }
+      } finally {
+        HybridScanPipeline.shutdown()
       }
     }
   }

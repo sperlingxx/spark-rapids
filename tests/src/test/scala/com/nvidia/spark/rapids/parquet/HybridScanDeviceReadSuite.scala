@@ -19,10 +19,13 @@ package com.nvidia.spark.rapids.parquet
 import java.io.{File, RandomAccessFile}
 import java.nio.{ByteBuffer, ByteOrder}
 
-import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer}
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer, HybridScanReader}
 import com.nvidia.spark.rapids.{GpuColumnVector, GpuMetric, LocalGpuMetric, NoopMetric, RapidsConf, SparkQueryCompareTestSuite, TestUtils}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsConf.GpuDirectStorageMode
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
@@ -254,6 +257,104 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
     // but no dictionary holds it, so only the dictionary pages are read.
     FilterCase("a filter no dictionary matches", EqualTo("filter_str", "key_500"),
       deviceReads = 1, hostReads = 0))
+
+  Seq(true, false).foreach { direct =>
+    Seq(1.0, 0.9).foreach { keepThreshold =>
+      test(s"native chunks reuse input (direct=$direct, keepThreshold=$keepThreshold)") {
+        withTempPath { dir =>
+          val expected = withCpuSparkSession { spark =>
+            spark.range(0, 20000, 1, 1).selectExpr(
+              "CAST(id AS INT) AS sorted_int",
+              "CAST(id % 100 AS INT) AS filter_int",
+              "CASE WHEN id % 7 = 0 THEN NULL ELSE " +
+                "CONCAT('key_', REPEAT('x', CAST(id % 200 AS INT))) END AS filter_str",
+              "id * 2 AS payload_long",
+              "id AS unprojected"
+            ).write.option("parquet.block.size", 16 * 1024 * 1024)
+              .option("parquet.page.size", 4096).option("parquet.enable.dictionary", false)
+              .parquet(dir.getPath)
+            spark.read.parquet(dir.getPath).filter("sorted_int < 10000")
+              .select(readSchema.fieldNames.head, readSchema.fieldNames.tail: _*).collect()
+              .map { row =>
+                (row.getInt(0), row.getInt(1), Option(row.getString(2)), row.getLong(3))
+              }.toSeq
+          }
+          val path = new Path(dir.listFiles().find(_.getName.endsWith(".parquet")).get.toURI)
+          val metrics = newMetrics() + (GpuMetric.NUM_OUTPUT_BATCHES -> new LocalGpuMetric)
+          val rangeReader = new CountingReader(path, metrics, direct)
+          val filters = new HybridScanFilters(readSchema, true,
+            Array(LessThan("sorted_int", 10000)))
+          val pipeline = new HybridScanPipeline(
+            newContext(filters, GpuDirectStorageMode.ON).copy(
+              filterKeepThreshold = keepThreshold, execMetrics = metrics))
+          val options = HybridScanPipeline.parquetOptions(readSchema.fieldNames)
+          val actual = ArrayBuffer[(Int, Int, Option[String], Long)]()
+          var batches = 0
+          val inputs = ArrayBuffer[DeviceMemoryBuffer]()
+          var closedReaders = 0
+          withResource(new HybridScanFileByteSource(fileIO, path, metrics, rangeReader)) { source =>
+            withResource(thriftFooter(path)) { footer =>
+              withResource(filters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
+                val fetched = withResource(HybridScanPipeline.openReader(footer, options,
+                    NoopMetric)) { reader =>
+                  assert(reader.allRowGroups().length == 1)
+                  pipeline.planAndFetch(HybridScanSplit(source, 0, rangeReader.fileSize),
+                    reader, ast, allowDictionaryPruning = false).get
+                }
+
+                def newReader(): HybridScanReader = {
+                  new HybridScanReader(footer, options) {
+                    override def setupChunkingForAllColumns(
+                        outputLimit: Long,
+                        memoryLimit: Long,
+                        rowGroups: Array[Int],
+                        chunks: Array[DeviceMemoryBuffer]): Unit = {
+                      inputs ++= chunks
+                      super.setupChunkingForAllColumns(outputLimit, memoryLimit, rowGroups, chunks)
+                    }
+
+                    override def close(): Unit = {
+                      super.close()
+                      closedReaders += 1
+                    }
+                  }
+                }
+
+                withResource(pipeline.materializeFetchedChunked(() => newReader(), ast, fetched,
+                    8192, 256 * 1024)) { output =>
+                  assert(fetched.isClosed)
+                  assert(closedReaders == 1)
+                  assert(inputs.nonEmpty && inputs.forall(_.getRefCount == 0))
+                  output.foreach { batch =>
+                    withResource(batch) { _ =>
+                      batches += 1
+                      withResource(GpuColumnVector.extractColumns(batch).safeMap(_.copyToHost())) {
+                        columns =>
+                          (0 until batch.numRows()).foreach { i =>
+                            val text = if (columns(2).isNullAt(i)) {
+                              None
+                            } else {
+                              Some(columns(2).getUTF8String(i).toString)
+                            }
+                            actual += ((columns(0).getInt(i), columns(1).getInt(i), text,
+                              columns(3).getLong(i)))
+                          }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          assert(batches > 1)
+          assert(actual.sortBy(_._1).toSeq == expected.sortBy(_._1))
+          assert(metrics(GpuMetric.NUM_OUTPUT_BATCHES).value == batches)
+          assert(rangeReader.deviceReads == (if (direct) 1 else 0))
+          assert(rangeReader.hostReads == (if (direct) 0 else 1))
+        }
+      }
+    }
+  }
 
   for (filterCase <- filterCases; mode <- readModes; direct <- Seq(true, false)) {
     val file = if (direct) "a device-direct file" else "a file not readable to the device"

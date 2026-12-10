@@ -78,15 +78,15 @@ object CachedGpuBatchIterator {
     withResource(producer) { _ =>
       if (producer.hasNext) {
         // Special case for the first one.
-        closeOnExcept(producer.next) { firstTable =>
+        withResource(new SingleGpuDataProducer(producer.next)) { first =>
           if (!producer.hasNext) {
-            val ret =
+            withResource(first.next) { firstTable =>
               new SingleGpuColumnarBatchIterator(GpuColumnVector.from(firstTable, dataTypes))
-            firstTable.close()
-            ret
+            }
           } else {
             closeOnExcept(mutable.Queue.empty[SpillableColumnarBatch]) { pending =>
-              pending += makeSpillableAndClose(firstTable, dataTypes)
+              // Transfer the first table before draining: a later failure must not close it twice.
+              pending += makeSpillableAndClose(first.next, dataTypes)
               producer.foreach { t =>
                 pending += makeSpillableAndClose(t, dataTypes)
               }

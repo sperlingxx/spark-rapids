@@ -33,7 +33,7 @@ import com.nvidia.spark.rapids.shims.SparkShimImpl
 import com.nvidia.spark.rapids.shims.parquet.ParquetSchemaClipShims
 import org.apache.hadoop.conf.Configuration
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{TaskContext, TaskKilledException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.util.RebaseDateTime
 import org.apache.spark.sql.connector.read.PartitionReader
@@ -209,6 +209,95 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
     val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
     withResource(outputAst) { o =>
       materialize(reader, fetched, ast, o)
+    }
+  }
+
+  /**
+   * Drain native output chunks before returning to downstream execution. The native reader borrows
+   * the staged buffers, so they and the filters stay alive through the entire drain. A retry
+   * discards cached outputs and opens a fresh reader, reusing the same compressed device input.
+   */
+  def materializeFetchedChunked(
+      newReader: () => HybridScanReader,
+      ast: Option[CompiledExpression],
+      fetched: FetchedColumnChunks,
+      targetBatchSizeBytes: Long,
+      maxChunkedReaderMemoryUsageSizeBytes: Long): GpuColumnarBatchIterator = {
+    require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
+    withResource(fetched) { f =>
+      withResource(outputFilter(ast.isDefined)) { outputAst =>
+        GpuSemaphore.acquireIfNecessary(TaskContext.get())
+
+        def drain(chunks: Array[DeviceMemoryBuffer]): GpuColumnarBatchIterator = {
+          withRetryNoSplit[GpuColumnarBatchIterator] {
+            // Commit only the successful attempt's decode/filter times and output batch count.
+            val attemptMetrics: Map[String, GpuMetric] = execMetrics.keys
+              .map(_ -> new LocalGpuMetric).toMap.withDefaultValue(NoopMetric)
+            val attemptPipeline = new HybridScanPipeline(context.copy(execMetrics = attemptMetrics))
+            val batches = withResource(attemptMetrics(HYBRID_SCAN_FOOTER_PARSE_TIME).ns {
+              newReader()
+            }) { reader =>
+              attemptPipeline.setDecodeFilter(reader, ast)
+              attemptMetrics(GPU_DECODE_TIME).ns {
+                reader.setupChunkingForAllColumns(targetBatchSizeBytes,
+                  maxChunkedReaderMemoryUsageSizeBytes, f.rowGroups, chunks)
+              }
+              // Deliberately a plain producer: the range-input adapter must not stream this reader.
+              val producer = attemptPipeline.chunkedTableProducer(reader, outputAst)
+              CachedGpuBatchIterator(producer, readDataSchema.fields.map(_.dataType))
+            }
+            closeOnExcept(batches) { _ =>
+              attemptMetrics.foreach { case (name, count) => addToMetric(name, count.value) }
+              batches
+            }
+          }
+        }
+
+        f.deviceFetch match {
+          case Some(deviceFetch) =>
+            val chunks = withRetryNoSplit[Array[DeviceMemoryBuffer]] {
+              NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
+                deviceFetch.source.fetchToDevice(deviceFetch.ranges)
+              }
+            }
+            withResource(chunks)(drain)
+          case None => withStagedOnDevice(f.hostChunks)(drain)
+        }
+      }
+    }
+  }
+
+  /** Borrows the reader and output filter; owns only the next nonempty table, until next(). */
+  private def chunkedTableProducer(
+      reader: HybridScanReader,
+      outputAst: Option[CompiledExpression]): GpuDataProducer[Table] = new GpuDataProducer[Table] {
+    private var pending: Option[Table] = None
+
+    override def hasNext: Boolean = {
+      while (pending.isEmpty && metric(GPU_DECODE_TIME).ns(reader.hasNextTableChunk())) {
+        if (Option(TaskContext.get()).exists(_.isInterrupted())) {
+          throw new TaskKilledException("hybrid scan chunked decode cancelled")
+        }
+        val table = NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE,
+            metric(GPU_DECODE_TIME)) {
+          reader.materializeAllColumnsChunk()
+        }
+        pending = finishMaterialize(table, outputAst)
+      }
+      pending.isDefined
+    }
+
+    override def next: Table = {
+      if (!hasNext) {
+        throw new NoSuchElementException()
+      }
+      val table = pending.get
+      pending = None
+      table
+    }
+
+    override def close(): Unit = {
+      withResource(pending) { _ => pending = None }
     }
   }
 
@@ -506,6 +595,13 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
         case None => materializeFromHostBuffers(reader, f)
       }
     }
+    finishMaterialize(table, outputAst)
+  }
+
+  /** Takes the decoded table; shared by eager decoding and every native output chunk. */
+  private def finishMaterialize(
+      table: Table,
+      outputAst: Option[CompiledExpression]): Option[Table] = {
     val filtered = closeOnExcept(table) { t =>
       // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
@@ -942,6 +1038,7 @@ object HybridScanPipeline extends Logging {
    * call this so they decide the same way. See [[isEligible]] for what makes a scan eligible.
    *
    * @param hybridScanAllowed whether the caller supports the hybrid scan for this scan
+   * @param supportsChunking whether this reader drains native chunks (MULTITHREADED only)
    */
   def configFor(
       rapidsConf: RapidsConf,
@@ -952,7 +1049,8 @@ object HybridScanPipeline extends Logging {
       filters: Array[Filter],
       useChunkedReader: Boolean,
       compressCfg: CpuCompressionConfig,
-      useFieldId: Boolean): Option[HybridScanConfig] = {
+      useFieldId: Boolean,
+      supportsChunking: Boolean = false): Option[HybridScanConfig] = {
     val failOnFallback = rapidsConf.testParquetHybridScanFailOnFallback
     if (!rapidsConf.isParquetHybridScanEnabled) {
       if (rapidsConf.isReaderGdsEnabled) {
@@ -971,7 +1069,7 @@ object HybridScanPipeline extends Logging {
       val config = HybridScanConfig(rapidsConf,
         new HybridScanFilters(readDataSchema, sqlConf.caseSensitiveAnalysis, pushedFilters))
       val eligible = isEligible(hybridScanEnabled = true, failOnFallback, readDataSchema,
-        config.filters, useChunkedReader,
+        config.filters, useChunkedReader && !supportsChunking,
         compressCfg.decompressSnappyCpu || compressCfg.decompressZstdCpu,
         useFieldId && ParquetSchemaClipShims.hasFieldIds(readDataSchema),
         sqlConf.ignoreCorruptFiles, GpuParquetFileFilterHandler.isDecryptionConfigured(hadoopConf),

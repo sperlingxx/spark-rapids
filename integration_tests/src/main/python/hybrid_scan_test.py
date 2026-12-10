@@ -14,7 +14,8 @@
 """Correctness tests for the libcudf hybrid scan Parquet reader.
 
 The reader runs only when several settings line up: the hybrid scan reader is enabled, the reader
-type is PERFILE or MULTITHREADED, and the chunked reader is off. A read that does not qualify falls back to the
+type is PERFILE or MULTITHREADED, and chunking is only enabled for MULTITHREADED.
+A read that does not qualify falls back to the
 parquet-mr path and still returns the right answer, so `hybrid_conf` makes a fallback fail the
 query instead; a test that is meant to fall back uses `fallback_conf`.
 """
@@ -57,6 +58,13 @@ hybrid_reader_confs = [
     pytest.param(hybrid_conf(), id='perfile'),
     pytest.param(hybrid_mt_conf(), id='multithreaded'),
 ]
+
+chunked_mt_conf = hybrid_mt_conf(**{
+    'spark.rapids.sql.reader.chunked': 'true',
+    'spark.rapids.sql.batchSizeBytes': '8k',
+})
+hybrid_reader_confs_with_chunking = hybrid_reader_confs + [
+    pytest.param(chunked_mt_conf, id='multithreaded_chunked')]
 
 # The fallback variant (failOnFallback off) on both modes, for reads the hybrid path declines: the
 # gate must hand them to parquet-mr unchanged on whichever reader is in use.
@@ -437,7 +445,7 @@ def test_parquet_scan_row_groups_fetched_from_pool_threads(spark_tmp_path, reade
     ['payload_str'],                                # the filter column is not projected
     ['sorted_int', 'payload_long', 'payload_str'],
 ], ids=['filter_col_only', 'payload_col_only', 'both'])
-@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs_with_chunking)
 def test_hybrid_scan_projections(spark_tmp_path, columns, reader_confs):
     data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
     with_cpu_session(lambda spark: write_test_data(spark, data_path, files=4))
@@ -585,7 +593,7 @@ def test_hybrid_scan_small_h2d_packs(spark_tmp_path, max_pack):
 
 
 @pytest.mark.skipif(is_not_utc(), reason="LEGACY datetime rebase mode is only supported for UTC timezone")
-@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs_with_chunking)
 def test_hybrid_scan_legacy_old_date_filter_throws(spark_tmp_path, reader_confs):
     """A LEGACY file stores pre-1582 dates in another calendar, which the reader cannot tell.
 
@@ -673,7 +681,9 @@ def test_hybrid_scan_multithreaded_all_files_pruned(spark_tmp_path):
 
 
 @allow_non_gpu('CollectLimitExec')
-def test_hybrid_scan_multithreaded_early_limit_closes_cleanly(spark_tmp_path):
+@pytest.mark.parametrize('reader_conf', [hybrid_mt_conf(), chunked_mt_conf],
+                         ids=['eager', 'chunked'])
+def test_hybrid_scan_multithreaded_early_limit_closes_cleanly(spark_tmp_path, reader_conf):
     """A limit stops the task before every file's batches are drained, so the reader closes with
     reads still queued (the MULTITHREADED cancellation path). Which rows come back is not fixed,
     so only the count is checked. The top-level limit lands on the CPU as CollectLimitExec.
@@ -682,7 +692,7 @@ def test_hybrid_scan_multithreaded_early_limit_closes_cleanly(spark_tmp_path):
     with_cpu_session(lambda spark: write_test_data(spark, data_path, files=8))
     rows = with_gpu_session(
         lambda spark: spark.read.parquet(data_path).filter('sorted_int >= 0').limit(5).collect(),
-        conf=hybrid_mt_conf())
+        conf=reader_conf)
     assert len(rows) == 5
 
 
@@ -800,7 +810,7 @@ def test_hybrid_scan_unfiltered_read(spark_tmp_path, reader_confs):
         lambda spark: spark.read.parquet(data_path), conf=reader_confs)
 
 
-@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs_with_chunking)
 def test_hybrid_scan_partitioned_read(spark_tmp_path, reader_confs):
     """Partition columns are attached per file after decode, so a multi-partition read must pair
     each file's rows with its own partition value. On MULTITHREADED this is done inline in the

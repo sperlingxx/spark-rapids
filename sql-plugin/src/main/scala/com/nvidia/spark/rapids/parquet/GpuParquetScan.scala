@@ -1356,7 +1356,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
   // Set only for an eligible scan; scopes hybrid to the MULTITHREADED cloud reader path.
   protected val hybridScanConfig: Option[HybridScanConfig] = HybridScanPipeline.configFor(
     rapidsConf, sqlConf, broadcastedConf.value.value, hybridScanAllowed, readDataSchema, filters,
-    useChunkedReader, compressCfg, readUseFieldId)
+    useChunkedReader, compressCfg, readUseFieldId, supportsChunking = true)
   private val hybridScanFailOnFallback = rapidsConf.testParquetHybridScanFailOnFallback
 
   // We can't use the coalescing files reader when InputFileName, InputFileBlockStart,
@@ -1643,6 +1643,9 @@ case class GpuParquetMultiFilePartitionReaderFactory(
         readFooter,
         maxReadBatchSizeRows = maxReadBatchSizeRows,
         maxReadBatchSizeBytes = maxReadBatchSizeBytes,
+        useChunkedReader = useChunkedReader,
+        targetBatchSizeBytes = targetBatchSizeBytes,
+        maxChunkedReaderMemoryUsageSizeBytes = maxChunkedReaderMemoryUsageSizeBytes,
         maxGpuColumnSizeBytes = maxGpuColumnSizeBytes,
         partitionSchema = partitionSchema,
         poolConf = poolConf,
