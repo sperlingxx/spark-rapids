@@ -120,7 +120,7 @@ def write_test_data(spark, path, num_rows=20000, row_group_size=8192, files=1):
     "filter_str != 'key_3' AND sorted_int < 300",
     'NOT (sorted_int >= 100)',
 ], ids=lambda w: w.replace(' ', '_'))
-@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs_with_chunking)
 def test_hybrid_scan_filters(spark_tmp_path, where, reader_confs):
     data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
     with_cpu_session(lambda spark: write_test_data(spark, data_path))
@@ -138,7 +138,7 @@ def test_hybrid_scan_filters(spark_tmp_path, where, reader_confs):
     # Nothing is ruled out.
     'sorted_int >= 0',
 ], ids=['none_survive_stats', 'none_survive_dict', 'all_survive'])
-@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs_with_chunking)
 def test_hybrid_scan_pruning_extremes(spark_tmp_path, where, reader_confs):
     data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
     with_cpu_session(lambda spark: write_test_data(spark, data_path))
