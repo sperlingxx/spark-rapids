@@ -421,7 +421,10 @@ object GpuEquivalentExpressions {
     } else {
       exprs.map { expr =>
         expr.transform {
-          case c: GpuCombinable if filtered.contains(c.getCombiner()) =>
+          // The candidate scan skips subqueries in tasks, but this rewrite visits them again.
+          case c: GpuCombinable
+              if (TaskContext.get == null || c.find(_.isInstanceOf[PlanExpression[_]]).isEmpty) &&
+                filtered.contains(c.getCombiner()) =>
             val replacement = filtered(c.getCombiner()).getReplacementExpression(c)
             replacement.getOrElse(c)
         }

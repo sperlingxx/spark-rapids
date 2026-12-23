@@ -16,12 +16,15 @@
 
 package org.apache.spark.sql.rapids.catalyst.expressions
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCast, GpuCoalesce, GpuIf, GpuIsNull, GpuLiteral, GpuMonotonicallyIncreasingID}
+import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCast, GpuCoalesce, GpuIf, GpuIsNull, GpuLiteral, GpuMonotonicallyIncreasingID, TestUtils}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression}
-import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuSqrt, GpuSubtract}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.plans.logical.Range
+import org.apache.spark.sql.execution.{RangeExec, SparkPlan, SubqueryExec}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuConcat, GpuContains, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiContains, GpuMultiply, GpuScalarSubquery, GpuSqrt, GpuSubtract}
 import org.apache.spark.sql.rapids.aggregate.GpuExtractChunk32
 import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
 
@@ -30,6 +33,26 @@ import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringT
  * and changed to use GPU expressions.
  */
 class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
+
+  test("combining contains expressions in a task skips scalar subqueries") {
+    val input = AttributeReference("s", StringType)()
+    val subqueryChild = new RangeExec(Range(0, 1, 1, Some(1))) {
+      override def doCanonicalize(): SparkPlan = {
+        fail("The combiner must not canonicalize the scalar subquery in a task")
+      }
+    }
+    val scalar = GpuScalarSubquery(SubqueryExec("v", subqueryChild), NamedExpression.newExprId)
+    val withSubquery = GpuContains(
+      GpuConcat(Seq(input, GpuCast(scalar, StringType)())), GpuLiteral("95"))
+    val expressions = Seq(GpuContains(input, GpuLiteral("a")),
+      GpuContains(input, GpuLiteral("7")), withSubquery)
+
+    TestUtils.withMockTaskContext() {
+      val rewritten = GpuEquivalentExpressions.replaceMultiExpressions(expressions, new SQLConf)
+      assert(rewritten.take(2).forall(_.exists(_.isInstanceOf[GpuMultiContains])))
+      assert(rewritten(2) eq withSubquery)
+    }
+  }
 
   test("Gpu Expression Equivalence - basic") {
     val equivalence = new GpuEquivalentExpressions
